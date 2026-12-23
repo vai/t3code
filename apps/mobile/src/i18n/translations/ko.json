@@ -2985,6 +2985,7 @@
   "6f62a89b8062fabc": [["url"], "에서 또는 패키지 관리자로 GitLab 명령줄 도구(", ["cli"], ")를 설치하세요(예: ", ["command"], ")."],
   "d5cc844bdcc7fde5": ["Azure 명령줄 도구(", ["cli"], ")를 설치한 후 ", ["command"], "로 Azure DevOps 지원을 켜세요."],
   "9596ea2497ab3328": "설정 → 소스 제어 및 이슈에서 Bitbucket 토큰을 추가하세요.",
+  "d0b12a54a5dd447d": "Add a Tangled handle and app password in Settings → Source control & issues to open pull requests.",
   "6af062189346cfa1": [["install"], "로 Origin CLI를 설치한 후 ", ["login"], "을(를) 실행하세요."],
   "795d518c8f085157": [["fjUrl"], "에서 ", ["fj"], " 0.6 이상을 설치하고 ", ["fjLogin"], "을(를) 실행하거나, ", ["gtUrl"], "에서 ", ["gt"], " 2.0 이상을 설치하고 Forgejo 또는 Gitea 서버마다 ", ["gtLogin"], "을(를) 실행하세요."],
   "b7670144df114730": [["install"], "로 GitCafe CLI를 설치한 후 ", ["login"], "을(를) 실행하거나, 설정에 토큰을 저장하거나, 서버에서 ", ["variable"], "을(를) 설정하세요."],

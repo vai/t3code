@@ -3008,6 +3008,7 @@
   "6f62a89b8062fabc": ["Zainstaluj narzędzie wiersza poleceń GitLaba (", ["cli"], ") z ", ["url"], " lub menedżerem pakietów (na przykład ", ["command"], ")."],
   "d5cc844bdcc7fde5": ["Zainstaluj narzędzia wiersza poleceń Azure (", ["cli"], "), a potem włącz obsługę Azure DevOps poleceniem ", ["command"], "."],
   "9596ea2497ab3328": "Dodaj token Bitbucketa w Ustawienia → Kontrola wersji i zgłoszenia.",
+  "d0b12a54a5dd447d": "Add a Tangled handle and app password in Settings → Source control & issues to open pull requests.",
   "6af062189346cfa1": ["Zainstaluj Origin CLI poleceniem ", ["install"], ", a potem uruchom ", ["login"], "."],
   "795d518c8f085157": ["Zainstaluj ", ["fj"], " 0.6 lub nowszy z ", ["fjUrl"], " i uruchom ", ["fjLogin"], ", albo zainstaluj ", ["gt"], " 2.0 lub nowszy z ", ["gtUrl"], " i uruchom ", ["gtLogin"], " dla każdego serwera Forgejo lub Gitea."],
   "b7670144df114730": ["Zainstaluj GitCafe CLI poleceniem ", ["install"], ", a potem uruchom ", ["login"], ", zapisz token w Ustawieniach lub ustaw ", ["variable"], " na serwerze."],

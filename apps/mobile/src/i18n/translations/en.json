@@ -2989,6 +2989,7 @@
   "6f62a89b8062fabc": ["Install the GitLab command-line tool (", ["cli"], ") from ", ["url"], " or your package manager (for example ", ["command"], ")."],
   "d5cc844bdcc7fde5": ["Install the Azure command-line tools (", ["cli"], "), then enable Azure DevOps support with ", ["command"], "."],
   "9596ea2497ab3328": "Add a Bitbucket token in Settings → Source control & issues.",
+  "d0b12a54a5dd447d": "Add a Tangled handle and app password in Settings → Source control & issues to open pull requests.",
   "6af062189346cfa1": ["Install the Origin CLI with ", ["install"], ", then run ", ["login"], "."],
   "795d518c8f085157": ["Install ", ["fj"], " 0.6 or later from ", ["fjUrl"], " and run ", ["fjLogin"], ", or install ", ["gt"], " 2.0 or later from ", ["gtUrl"], " and run ", ["gtLogin"], " for each Forgejo or Gitea server."],
   "b7670144df114730": ["Install the GitCafe CLI with ", ["install"], ", then run ", ["login"], ", save a token in Settings, or set ", ["variable"], " on the server."],

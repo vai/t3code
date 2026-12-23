@@ -3009,6 +3009,7 @@
   "6f62a89b8062fabc": ["GitLab のコマンドラインツール (", ["cli"], ") を ", ["url"], " から、またはパッケージマネージャー (例: ", ["command"], ") でインストールしてください。"],
   "d5cc844bdcc7fde5": ["Azure のコマンドラインツール (", ["cli"], ") をインストールしてから、", ["command"], " で Azure DevOps のサポートを有効にしてください。"],
   "9596ea2497ab3328": "設定 → ソース管理と Issue で Bitbucket のトークンを追加してください。",
+  "d0b12a54a5dd447d": "Add a Tangled handle and app password in Settings → Source control & issues to open pull requests.",
   "6af062189346cfa1": [["install"], " で Origin CLI をインストールしてから、", ["login"], " を実行してください。"],
   "795d518c8f085157": ["Forgejo または Gitea のサーバーごとに、", ["fjUrl"], " から ", ["fj"], " 0.6 以降をインストールして ", ["fjLogin"], " を実行するか、", ["gtUrl"], " から ", ["gt"], " 2.0 以降をインストールして ", ["gtLogin"], " を実行してください。"],
   "b7670144df114730": [["install"], " で GitCafe CLI をインストールしてから、", ["login"], " を実行するか、設定にトークンを保存するか、サーバーで ", ["variable"], " を設定してください。"],

@@ -64,6 +64,7 @@
     "@t3tools/source-control-gitcafe": "workspace:*",
     "@t3tools/source-control-github": "workspace:*",
     "@t3tools/source-control-gitlab": "workspace:*",
+    "@t3tools/source-control-tangled": "workspace:*",
     "@t3tools/source-control-tanstack-source": "workspace:*",
     "character-entities": "2.0.2",
     "character-entities-legacy": "3.0.0",
