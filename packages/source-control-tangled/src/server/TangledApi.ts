@@ -23,6 +23,15 @@ const INDEX_ORIGIN = "https://api.tangled.org";
 const WEB_ORIGIN = "https://tangled.org";
 const ATTESTATION = "org.tangled.graph.attestation";
 const TIMEOUT = Duration.seconds(20);
+/** A spindle (Tangled CI) or a would-be knot answers quickly or not at all for a page that waits. */
+const SPINDLE_TIMEOUT = Duration.seconds(4);
+const KNOT_PROBE_TIMEOUT = Duration.seconds(3);
+/** queryPipelines' largest page. */
+const PIPELINE_PAGE = 250;
+/** A finished commit's pipelines stand until a retry, which a refresh asks about. */
+const SETTLED_PIPELINES_TTL = Duration.minutes(5);
+const RUNNING_PIPELINES_TTL = Duration.seconds(15);
+const PIPELINE_CACHE_CAPACITY = 512;
 const NO_REDIRECT: RequestInit = { redirect: "manual" };
 /** A password the account's server refused is not offered again for this long. */
 const REFUSED_SIGN_IN_HOLD = Duration.minutes(15);
@@ -62,7 +71,30 @@ const Problem = Schema.Struct({
   message: Schema.optional(Schema.String),
 });
 const MiniDoc = Schema.Struct({ did: Schema.String, handle: Schema.String, pds: Schema.String });
-const RepoRecord = Schema.Struct({ uri: Schema.String, knot: Schema.String });
+const RepoRecord = Schema.Struct({
+  uri: Schema.String,
+  knot: Schema.String,
+  value: Schema.optional(Schema.Struct({ spindle: Schema.optional(Schema.NullOr(Schema.String)) })),
+});
+const KnotDescription = Schema.Struct({ did: Schema.String });
+const Workflow = Schema.Struct({
+  name: Schema.String,
+  status: Schema.String,
+  startedAt: Schema.optional(Schema.String),
+  finishedAt: Schema.optional(Schema.String),
+  error: Schema.optional(Schema.String),
+});
+const Pipeline = Schema.Struct({
+  id: Schema.String,
+  commit: Schema.String,
+  createdAt: Schema.String,
+  workflows: Schema.Array(Workflow),
+});
+const PipelineList = Schema.Struct({
+  pipelines: Schema.Array(Pipeline),
+  cursor: Schema.optional(Schema.String),
+  total: Schema.optional(Schema.Int),
+});
 const Markup = Schema.Struct({ text: Schema.String });
 const PullList = Schema.Struct({
   items: Schema.Array(
@@ -165,6 +197,8 @@ export interface TangledRepository {
   readonly repoDid: string;
   /** The knot that hosts the repository's git, as `knot1.tangled.sh`. */
   readonly knot: string;
+  /** The host of the spindle that runs its pipelines, or null when it names none T3 Code reaches. */
+  readonly spindle: string | null;
 }
 
 export type TangledPullSummary = (typeof PullList.Type)["items"][number];
@@ -173,6 +207,30 @@ export type TangledPatch = (typeof PatchList.Type)["items"][number]["value"];
 export type TangledSession = typeof Session.Type;
 export type TangledComments = typeof CommentList.Type;
 export type TangledRecord = typeof KnotRecord.Type;
+export type TangledPipeline = typeof Pipeline.Type;
+
+/** A spindle workflow that will not change by itself. */
+export const SETTLED_WORKFLOW = new Set(["success", "failed", "timeout", "cancelled"]);
+
+/**
+ * A name T3 Code may send a request to when a remote or a record names it: a dotted DNS name, no
+ * IP literal, port or user, and none of the names that mean this machine or its network. A public
+ * name may still resolve to a private address; that is not checked here.
+ */
+export function isPublicHostname(host: string): boolean {
+  const name = host.toLowerCase();
+  return (
+    name.length <= 253 &&
+    /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(name) &&
+    !/(?:^|\.)(?:localhost|local|internal|localdomain|home\.arpa|arpa)$/u.test(name)
+  );
+}
+
+/** The host a `did:web` names, when it is a plain public one. */
+function didWebHost(did: string | null | undefined): string | null {
+  const host = /^did:web:([^:%/]+)$/u.exec(did ?? "")?.[1]?.toLowerCase();
+  return host !== undefined && isPublicHostname(host) ? host : null;
+}
 
 const ticketUri = (repoDid: string, number: number) => `at://${repoDid}/${TICKET}/${number}`;
 
@@ -307,6 +365,21 @@ export class TangledApi extends Context.Service<
       readonly body: string;
       readonly targetBranch: string;
     }) => Effect.Effect<number, TangledApiError>;
+    /**
+     * Whether `host` is a knot: it describes itself as `did:web:<host>`. Fails when the host
+     * could not say (unreachable, slow, or a server error), which is not a no.
+     */
+    readonly isKnot: (host: string) => Effect.Effect<boolean, TangledApiError>;
+    /**
+     * The pipelines the repository's spindle ran for each commit, in one request. A commit is
+     * missing from the answer when the spindle's page could not vouch for it.
+     */
+    readonly pipelines: (
+      repository: TangledRepository & { readonly spindle: string },
+      commits: ReadonlyArray<string>,
+    ) => Effect.Effect<ReadonlyMap<string, ReadonlyArray<TangledPipeline>>, TangledApiError>;
+    /** Drops kept pipelines (of one `owner/name`, or all), so the next read asks the spindle. */
+    readonly forgetPipelines: (repository?: string) => Effect.Effect<void>;
   }
 >()("@t3tools/source-control-tangled/server/TangledApi") {}
 
@@ -346,6 +419,8 @@ const decodeRecordVersions = Schema.decodeEffect(Schema.fromJsonString(RecordVer
 const decodeWritten = Schema.decodeEffect(Schema.fromJsonString(Written));
 const decodeRef = Schema.decodeEffect(Schema.fromJsonString(Ref));
 const decodeMergeCheck = Schema.decodeEffect(Schema.fromJsonString(MergeCheck));
+const decodeKnotDescription = Schema.decodeOption(Schema.fromJsonString(KnotDescription));
+const decodePipelineList = Schema.decodeEffect(Schema.fromJsonString(PipelineList));
 
 /** A knot's `did:web`, its port written `%3A` (Tangled's Rust SDK, `did_web::from_host`). */
 const knotDid = (knot: string) =>
@@ -413,6 +488,9 @@ export const make = Effect.gen(function* () {
     readonly post?: boolean;
     readonly token?: Redacted.Redacted<string>;
     readonly accept?: string;
+    readonly timeout?: Duration.Input;
+    /** A request to a host that may not be Tangled's at all: its failures are not warnings. */
+    readonly quiet?: boolean;
   }) {
     yield* Effect.annotateCurrentSpan({ "tangled.operation": input.operation });
     const host = hostOf(input.url);
@@ -435,14 +513,14 @@ export const make = Effect.gen(function* () {
           Effect.map((text) => ({ status: response.status, headers: response.headers, text })),
         ),
       ),
-      Effect.timeout(TIMEOUT),
+      Effect.timeout(input.timeout ?? TIMEOUT),
       // Client spans expose query strings carrying branch names.
       Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
       // fetch would carry the bearer token to any redirect target.
       Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT),
       // Only the failure's kind is kept: the request carries the password or a token.
       Effect.tapError((failure) =>
-        Effect.logWarning("Tangled request failed", {
+        (input.quiet ? Effect.logDebug : Effect.logWarning)("Tangled request failed", {
           operation: input.operation,
           host,
           failure: failure._tag,
@@ -463,7 +541,7 @@ export const make = Effect.gen(function* () {
     const name = Option.getOrUndefined(decodeProblem(reply.text))?.error;
     const error = name === undefined ? undefined : transportSafeSourceControlErrorValue(name);
     const reason = reasonFor(reply.status, name);
-    const log = reply.status === 404 ? Effect.logDebug : Effect.logWarning;
+    const log = reply.status === 404 || input.quiet ? Effect.logDebug : Effect.logWarning;
     yield* log("Tangled request refused", {
       operation: input.operation,
       host,
@@ -557,7 +635,13 @@ export const make = Effect.gen(function* () {
             status: null,
             detail: "Tangled returned a repository T3 Code could not read.",
           });
-        return { owner, name, repoDid, knot: record.knot } satisfies TangledRepository;
+        return {
+          owner,
+          name,
+          repoDid,
+          knot: record.knot,
+          spindle: didWebHost(record.value?.spindle),
+        } satisfies TangledRepository;
       }),
     cacheOptions,
   );
@@ -815,7 +899,110 @@ export const make = Effect.gen(function* () {
     return { uri: written.uri, cid: written.cid };
   });
 
+  const isKnot = Effect.fn("TangledApi.isKnot")(function* (host: string) {
+    if (!isPublicHostname(host)) return false;
+    const answer = yield* send({
+      operation: "describeKnot",
+      url: xrpc(`https://${host}`, "org.tangled.knot.describeKnot", {}),
+      timeout: KNOT_PROBE_TIMEOUT,
+      quiet: true,
+    }).pipe(
+      Effect.asSome,
+      // A host that answers, but not as a knot does, is not one; a busy one may yet be.
+      Effect.catchIf(
+        (cause) =>
+          cause.status !== null &&
+          cause.status >= 400 &&
+          cause.status < 500 &&
+          cause.status !== 429,
+        () => Effect.succeed(Option.none<string>()),
+      ),
+    );
+    return Option.isSome(answer)
+      ? Option.exists(
+          decodeKnotDescription(answer.value),
+          (knot) => knot.did.toLowerCase() === `did:web:${host.toLowerCase()}`,
+        )
+      : false;
+  });
+
+  const keptPipelines = new Map<
+    string,
+    {
+      readonly pipelines: ReadonlyArray<TangledPipeline>;
+      readonly until: number;
+      readonly repository: string;
+    }
+  >();
+  const pipelines = Effect.fn("TangledApi.pipelines")(function* (
+    repository: TangledRepository & { readonly spindle: string },
+    commits: ReadonlyArray<string>,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const keyOf = (commit: string) => `${repository.spindle}\n${repository.repoDid}\n${commit}`;
+    const found = new Map<string, ReadonlyArray<TangledPipeline>>();
+    const asked: Array<string> = [];
+    for (const commit of new Set(commits)) {
+      const kept = keptPipelines.get(keyOf(commit));
+      if (kept !== undefined && kept.until > now) found.set(commit, kept.pipelines);
+      else asked.push(commit);
+    }
+    if (asked.length === 0) return found;
+    // `commits` is an array parameter: each commit is its own `commits=`.
+    const query = new URLSearchParams({ repo: repository.repoDid, limit: String(PIPELINE_PAGE) });
+    for (const commit of asked) query.append("commits", commit);
+    const page = yield* call(decodePipelineList, {
+      operation: "queryPipelines",
+      url: `https://${repository.spindle}/xrpc/org.tangled.ci.queryPipelines?${query}`,
+      timeout: SPINDLE_TIMEOUT,
+    });
+    const byCommit = new Map<string, Array<TangledPipeline>>();
+    for (const pipeline of page.pipelines) {
+      const list = byCommit.get(pipeline.commit);
+      if (list === undefined) byCommit.set(pipeline.commit, [pipeline]);
+      else list.push(pipeline);
+    }
+    // A page cut short vouches for no commit: one may have older pipelines past it.
+    if (
+      page.total === undefined
+        ? page.cursor !== undefined && page.cursor !== ""
+        : page.total > page.pipelines.length
+    )
+      return found;
+    for (const commit of asked) {
+      const list = byCommit.get(commit) ?? [];
+      found.set(commit, list);
+      // None yet may be one about to start.
+      const settled =
+        list.length > 0 &&
+        list.every((pipeline) =>
+          pipeline.workflows.every((workflow) => SETTLED_WORKFLOW.has(workflow.status)),
+        );
+      const key = keyOf(commit);
+      keptPipelines.delete(key);
+      keptPipelines.set(key, {
+        repository: `${repository.owner}/${repository.name}`.toLowerCase(),
+        pipelines: list,
+        until: now + Duration.toMillis(settled ? SETTLED_PIPELINES_TTL : RUNNING_PIPELINES_TTL),
+      });
+    }
+    for (const key of keptPipelines.keys()) {
+      if (keptPipelines.size <= PIPELINE_CACHE_CAPACITY) break;
+      keptPipelines.delete(key);
+    }
+    return found;
+  });
+
   return TangledApi.of({
+    isKnot,
+    pipelines,
+    forgetPipelines: Effect.fn("TangledApi.forgetPipelines")((repository?: string) =>
+      Effect.sync(() => {
+        const named = repository?.replace(/^(?:@|%40)/iu, "").toLowerCase();
+        for (const [key, kept] of keptPipelines)
+          if (named === undefined || kept.repository === named) keptPipelines.delete(key);
+      }),
+    ),
     repository: Effect.fn("TangledApi.repository")(function* (owner, name) {
       return yield* Cache.get(repositories, `${owner}\n${name}`);
     }),

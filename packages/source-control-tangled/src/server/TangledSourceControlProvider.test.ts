@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, SourceControlProviderKind } from "@t3tools/contracts";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -64,12 +64,17 @@ function setup(options: {
   readonly saved?: boolean;
   readonly submitPatch?: () => Response;
   readonly attest?: () => Response;
+  readonly remote?: string;
+  /** A host's answer to `describeKnot`, by its name. */
+  readonly describeKnot?: (host: string) => Response;
 }) {
   const sent: Array<Sent> = [];
   const json = (body: unknown, status = 200) => Response.json(body, { status });
   const respond = (method: string, url: URL): Response => {
     const at = `${url.origin}${url.pathname}`;
     const param = (name: string) => url.searchParams.get(name);
+    if (url.pathname === "/xrpc/org.tangled.knot.describeKnot")
+      return options.describeKnot?.(url.hostname) ?? new Response("Not Found", { status: 404 });
     switch (at) {
       case "https://api.tangled.org/xrpc/blue.microcosm.identity.resolveMiniDoc":
         return param("identifier") === "noetic.work"
@@ -164,7 +169,8 @@ function setup(options: {
     },
     git: {
       resolvePrimaryRemoteName: () => Effect.succeed("origin"),
-      readConfigValue: (_cwd, key) => Effect.succeed(key === "remote.origin.url" ? REMOTE : null),
+      readConfigValue: (_cwd, key) =>
+        Effect.succeed(key === "remote.origin.url" ? (options.remote ?? REMOTE) : null),
       execute: (input) =>
         Effect.succeed(
           TestSourceControlHost.processOutput(
@@ -187,6 +193,8 @@ function setup(options: {
     sent.filter((request) => request.method === "POST" || request.authorization !== undefined);
   return { sent, writes, layer, provider };
 }
+
+const KNOT_REMOTE = "git@knot.example.test:noetic.work/cozysky";
 
 const createInput = {
   cwd: "/repo",
@@ -385,6 +393,146 @@ describe("TangledSourceControlProvider", () => {
           ],
         ],
       );
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("claims a remote on a knot of its own once the host says it is that knot", () => {
+    const { sent, layer } = setup({
+      describeKnot: (host) =>
+        host === "knot.example.test"
+          ? // As knot1.tangled.sh answered on 2026-12-23, trimmed.
+            Response.json({
+              did: "did:web:knot.example.test",
+              version: "v1.21.0",
+              capabilities: [],
+            })
+          : host === "impostor.example.test"
+            ? Response.json({ did: "did:web:knot.example.test" })
+            : host === "busy.example.test"
+              ? new Response("Service Unavailable", { status: 503 })
+              : host === "pages.example.test"
+                ? new Response("<html></html>", { headers: { "content-type": "text/html" } })
+                : new Response("Not Found", { status: 404 }),
+    });
+    return Effect.gen(function* () {
+      const discovery = yield* TangledSourceControlProvider.makeDiscovery;
+      const refine = (remoteUrl: string) =>
+        discovery.refineUnknownRemote({
+          cwd: "/repo",
+          context: {
+            provider: { kind: SourceControlProviderKind.make("unknown"), name: "x", baseUrl: "x" },
+            remoteName: "origin",
+            remoteUrl,
+          },
+        });
+      const tangled = { kind: "tangled", name: "Tangled", baseUrl: "https://tangled.org" };
+      assert.deepStrictEqual(yield* refine(KNOT_REMOTE), tangled);
+      assert.deepStrictEqual(
+        yield* refine("https://knot.example.test/did:plc:5duz24vzmrhqjgdaqki4l4wd/cozysky"),
+        tangled,
+      );
+      for (const host of ["impostor", "pages", "git"])
+        assert.isNull(yield* refine(`git@${host}.example.test:a/b`), host);
+      // A host that could not say is not a no: discovery asks again.
+      const busy = yield* Effect.flip(refine("https://busy.example.test/a/b"));
+      assert.strictEqual(
+        busy.message,
+        "Tangled describeKnot failed: busy.example.test answered HTTP 503.",
+      );
+      const probed = sent.map((request) => request.url.href);
+
+      // Nothing is sent toward this machine, its network, a port or a remote holding a password.
+      for (const remote of [
+        "https://127.0.0.1/a/b",
+        "https://[::1]/a/b",
+        "git@localhost:a/b",
+        "git@intranet:a/b",
+        "git@box.internal:a/b",
+        "git@printer.local:a/b",
+        "https://knot.example.test:8443/a/b",
+        "ssh://git@knot.example.test:2222/a/b",
+        "https://me:secret@knot.example.test/a/b",
+        "http://knot.example.test/a/b",
+        "/srv/git/a/b",
+      ])
+        assert.isNull(yield* refine(remote), remote);
+      assert.deepStrictEqual(
+        sent.map((request) => request.url.href),
+        probed,
+      );
+      assert.deepStrictEqual(probed, [
+        "https://knot.example.test/xrpc/org.tangled.knot.describeKnot",
+        "https://knot.example.test/xrpc/org.tangled.knot.describeKnot",
+        "https://impostor.example.test/xrpc/org.tangled.knot.describeKnot",
+        "https://pages.example.test/xrpc/org.tangled.knot.describeKnot",
+        "https://git.example.test/xrpc/org.tangled.knot.describeKnot",
+        "https://busy.example.test/xrpc/org.tangled.knot.describeKnot",
+      ]);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("follows a claimed knot's remote to the repository on tangled.org", () => {
+    const { layer, provider } = setup({ remote: KNOT_REMOTE });
+    const context = {
+      provider: {
+        kind: SourceControlProviderKind.make("tangled"),
+        name: "Tangled",
+        baseUrl: "https://tangled.org",
+      },
+      remoteName: "origin",
+      remoteUrl: KNOT_REMOTE,
+    };
+    return Effect.gen(function* () {
+      const tangled = yield* provider;
+      // Unplaced, the knot's host is nobody's.
+      const unplaced = yield* Effect.flip(
+        tangled.getChangeRequest({ cwd: "/repo", reference: "26" }),
+      );
+      assert.strictEqual(unplaced.reason, "not-found");
+      const placed = yield* tangled.getChangeRequest({ cwd: "/repo", reference: "26", context });
+      assert.deepStrictEqual(
+        [placed.url, placed.headRepositoryNameWithOwner],
+        ["https://tangled.org/noetic.work/cozysky/pulls/26", "noetic.work/cozysky"],
+      );
+      const pulls = yield* tangled.listChangeRequests({
+        cwd: "/repo",
+        context,
+        headSelector: "feature",
+        state: "merged",
+      });
+      assert.deepStrictEqual(
+        pulls.map((entry) => entry.url),
+        ["https://tangled.org/noetic.work/cozysky/pulls/26"],
+      );
+      assert.strictEqual(
+        yield* tangled.resolveRemoteWebHost!({
+          cwd: "/repo",
+          context,
+          resolveContext: () => Effect.die("unused"),
+        }),
+        "tangled.org",
+      );
+
+      const identity = {
+        canonicalKey: "knot.example.test/noetic.work/cozysky",
+        locator: { source: "git-remote" as const, remoteName: "origin", remoteUrl: KNOT_REMOTE },
+        rootPath: "/repo",
+        provider: SourceControlProviderKind.make("unknown"),
+      };
+      const refined = yield* tangled.refineRepositoryIdentity!({
+        identity,
+        resolveContext: (input) => Effect.succeed({ ...input.context, provider: context.provider }),
+      });
+      assert.deepStrictEqual(refined, {
+        ...identity,
+        provider: SourceControlProviderKind.make("tangled"),
+        webUrl: "https://tangled.org/noetic.work/cozysky",
+      });
+      const elsewhere = yield* tangled.refineRepositoryIdentity!({
+        identity,
+        resolveContext: (input) => Effect.succeed(input.context),
+      });
+      assert.strictEqual(elsewhere, identity);
     }).pipe(Effect.provide(layer));
   });
 });

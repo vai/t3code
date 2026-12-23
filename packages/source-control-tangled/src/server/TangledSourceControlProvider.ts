@@ -11,8 +11,10 @@ import {
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
 import {
+  parseGitRemoteHost,
   readSourceControlHostSettings,
   recognizeRemoteWith,
+  unknownRemoteProvider,
 } from "@t3tools/source-control-core/shared/definition";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -62,6 +64,32 @@ export function repositoryFromRemoteUrl(url: string): string | null {
   return bare === "" ? null : `${bare}/${name}`;
 }
 
+/**
+ * The host to ask whether a remote is served by a knot of its own: an https or ssh remote with no
+ * port, no credentials in an https one, and a public DNS name (`TangledApi.isPublicHostname`), so a
+ * remote cannot point the probe at this machine or its network by name.
+ */
+export function knotProbeHost(remoteUrl: string): string | null {
+  const trimmed = remoteUrl.trim();
+  let host: string | undefined;
+  if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed)) {
+    const url = URL.parse(trimmed);
+    if (url === null || (url.protocol !== "https:" && url.protocol !== "ssh:") || url.port !== "")
+      return null;
+    if (url.protocol === "https:" && (url.username !== "" || url.password !== "")) return null;
+    host = url.hostname;
+  } else host = /^(?:[^@/:\s]+@)?([^@/:\s[\]]+):[^\s]/u.exec(trimmed)?.[1];
+  return host !== undefined && TangledApi.isPublicHostname(host) ? host.toLowerCase() : null;
+}
+
+/** A remote placed on Tangled: one of its own hosts, or a knot discovery claimed. */
+const isTangledRemote = (
+  remoteUrl: string,
+  context: SourceControlProvider.SourceControlProviderContext | undefined,
+) =>
+  recognizeRemoteWith(Tangled.definition, remoteUrl) !== null ||
+  (context?.remoteUrl === remoteUrl && context.provider.kind === KIND);
+
 /** The saved handle and app password, or null when either is missing. */
 export const savedCredential = (host: SourceControlHost.SourceControlHost["Service"]) =>
   host.settings.getWithSecrets(KIND).pipe(
@@ -80,6 +108,35 @@ export const savedCredential = (host: SourceControlHost.SourceControlHost["Servi
       );
     }),
   );
+
+// A knot's own host says nothing of Tangled; once discovery places it, the project is Tangled's
+// and its pages are on tangled.org.
+const refineRepositoryIdentity: NonNullable<
+  SourceControlProvider.SourceControlProvider["Service"]["refineRepositoryIdentity"]
+> = Effect.fn("TangledSourceControlProvider.refineRepositoryIdentity")(function* ({
+  identity,
+  resolveContext,
+}) {
+  if (!identity.rootPath || (identity.provider !== undefined && identity.provider !== "unknown"))
+    return identity;
+  const remote = parseGitRemoteHost(identity.locator.remoteUrl);
+  if (remote === null || knotProbeHost(identity.locator.remoteUrl) === null) return identity;
+  const context = yield* resolveContext({
+    cwd: identity.rootPath,
+    context: {
+      provider: unknownRemoteProvider(remote),
+      remoteName: identity.locator.remoteName,
+      remoteUrl: identity.locator.remoteUrl,
+    },
+  });
+  if (context?.provider.kind !== KIND) return identity;
+  const repository = repositoryFromRemoteUrl(identity.locator.remoteUrl);
+  return {
+    ...identity,
+    provider: KIND,
+    ...(repository === null ? {} : { webUrl: `https://${HOST}/${repository}` }),
+  };
+});
 
 export const makeDiscovery = Effect.gen(function* () {
   const host = yield* SourceControlHost.SourceControlHost;
@@ -125,12 +182,29 @@ export const makeDiscovery = Effect.gen(function* () {
     ),
   );
 
+  // A remote on a self-hosted knot names only the knot's host; the knot says what it is.
+  const refineUnknownRemote: NonNullable<SourceControlApiDiscoverySpec["refineUnknownRemote"]> = ({
+    context,
+  }) => {
+    const knot = knotProbeHost(context.remoteUrl);
+    return knot === null
+      ? Effect.succeed(null)
+      : api
+          .isKnot(knot)
+          .pipe(
+            Effect.map((isKnot) =>
+              isKnot ? { kind: KIND, name: "Tangled", baseUrl: `https://${HOST}` } : null,
+            ),
+          );
+  };
+
   return {
     type: "api",
     kind: KIND,
     label: "Tangled",
     installHint: INSTALL_HINT,
     probeAuth,
+    refineUnknownRemote,
   } satisfies SourceControlApiDiscoverySpec;
 });
 
@@ -194,7 +268,7 @@ export const make = Effect.gen(function* () {
         ),
       ));
     const repository =
-      remoteUrl && recognizeRemoteWith(Tangled.definition, remoteUrl) !== null
+      remoteUrl && isTangledRemote(remoteUrl, input.context)
         ? repositoryFromRemoteUrl(remoteUrl)
         : null;
     if (repository === null)
@@ -342,6 +416,11 @@ export const make = Effect.gen(function* () {
   return SourceControlProvider.SourceControlProvider.of({
     kind: KIND,
     repositoryNameFromRemoteUrl: repositoryFromRemoteUrl,
+    refineRepositoryIdentity,
+    // Pull requests are on tangled.org whichever knot serves the git.
+    resolveRemoteWebHost: Effect.fn("TangledSourceControlProvider.resolveRemoteWebHost")(
+      ({ context }) => Effect.succeed(context.provider.kind === KIND ? HOST : null),
+    ),
     getChangeRequest: Effect.fn("TangledSourceControlProvider.getChangeRequest")(function* (input) {
       return (yield* getPull(input)).pull;
     }),

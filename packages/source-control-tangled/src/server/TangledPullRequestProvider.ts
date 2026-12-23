@@ -1,6 +1,7 @@
 import type {
   PullRequestActor,
   PullRequestCapabilities,
+  PullRequestCheckStatus,
   PullRequestMergeMethod,
   PullRequestState,
   PullRequestViewerPermissions,
@@ -8,12 +9,20 @@ import type {
 import { diffFileSection } from "@t3tools/source-control-core/server/diffFileRevisions";
 import {
   PullRequestProviderError,
+  tailLogLines,
   type ProviderChangeRequest,
   type ProviderChangeRequestDetail,
+  type ProviderCheck,
+  type ProviderCheckLog,
+  type ProviderCheckReference,
   type ProviderDiffSlice,
   type ProviderRepositoryRef,
   type PullRequestProviderApi,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
+import {
+  rollupCheckStatuses,
+  sortChecks,
+} from "@t3tools/source-control-core/server/pullRequestChecks";
 import { toIsoUtc } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import { recognizeRemoteWith } from "@t3tools/source-control-core/shared/definition";
@@ -24,9 +33,11 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 
+import * as SpindleLogs from "./spindleLogs.ts";
 import * as Tangled from "../shared/definition.ts";
 import * as TangledApi from "./TangledApi.ts";
 import {
+  knotProbeHost,
   repositoryFromRemoteUrl,
   savedCredential,
   SETTINGS_PATH,
@@ -41,6 +52,120 @@ const MAX_LIST_PAGE = 100;
 const COMMENT_PAGE = 100;
 /** Past this a diff is cut at a file boundary and marked truncated. */
 const DIFF_MAX_BYTES = 8 * 1024 * 1024;
+/** A finished workflow's log replays in about a second; a running one never ends by itself. */
+const LOG_WAIT = Duration.seconds(10);
+const LOG_MAX_BYTES = 16 * 1024 * 1024;
+const LOG_CONCURRENCY = 4;
+const CHECK_ID = "tangled-pipeline:";
+
+/** Tangled's workflow statuses as checks: waiting for approval is waiting, a timeout failed. */
+const CHECK_STATUS: Readonly<Record<string, PullRequestCheckStatus>> = {
+  pending: "pending",
+  blocked: "pending",
+  running: "pending",
+  failed: "failure",
+  timeout: "failure",
+  cancelled: "cancelled",
+  success: "success",
+};
+const CHECK_DESCRIPTION: Readonly<Record<string, string>> = {
+  pending: "Waiting to start.",
+  blocked: "Waiting for approval on Tangled.",
+  running: "Running.",
+  timeout: "Timed out.",
+  cancelled: "Cancelled.",
+};
+
+/** What a workflow's log is read by: its spindle, repository, commit, pipeline and name. */
+interface WorkflowRef {
+  readonly spindle: string;
+  readonly repoDid: string;
+  readonly commit: string;
+  readonly pipeline: string;
+  readonly workflow: string;
+}
+
+const checkId = (ref: WorkflowRef) =>
+  CHECK_ID + JSON.stringify([ref.spindle, ref.repoDid, ref.commit, ref.pipeline, ref.workflow]);
+
+/** A check's `nativeId` read back, or null for anything this driver did not write. */
+function parseCheckId(nativeId: string | undefined): WorkflowRef | null {
+  if (nativeId === undefined || !nativeId.startsWith(CHECK_ID)) return null;
+  let parts: unknown;
+  try {
+    parts = JSON.parse(nativeId.slice(CHECK_ID.length));
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parts) || parts.length !== 5) return null;
+  const [spindle, repoDid, commit, pipeline, workflow] = parts as ReadonlyArray<unknown>;
+  return typeof spindle === "string" &&
+    TangledApi.isPublicHostname(spindle) &&
+    typeof repoDid === "string" &&
+    /^did:[a-z]+:[A-Za-z0-9._:%-]+$/u.test(repoDid) &&
+    typeof commit === "string" &&
+    /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u.test(commit) &&
+    typeof pipeline === "string" &&
+    /^[A-Za-z0-9._~-]{1,128}$/u.test(pipeline) &&
+    typeof workflow === "string" &&
+    workflow.length > 0 &&
+    workflow.length <= 256 &&
+    !/[\u0000-\u001f\u007f]/u.test(workflow)
+    ? { spindle, repoDid, commit, pipeline, workflow }
+    : null;
+}
+
+const epochOf = (time: string) =>
+  Option.getOrElse(Option.map(DateTime.make(time), DateTime.toEpochMillis), () => 0);
+
+/**
+ * One check per workflow name: where several pipelines ran a workflow on the commit (a push and a
+ * pull request, or a retry), the newest pipeline's run stands; at the same second, the later id.
+ */
+function pipelineChecks(
+  repository: TangledApi.TangledRepository & { readonly spindle: string },
+  commit: string,
+  pipelines: ReadonlyArray<TangledApi.TangledPipeline>,
+): ReadonlyArray<ProviderCheck> {
+  const newest = new Map<
+    string,
+    {
+      readonly pipeline: TangledApi.TangledPipeline;
+      readonly at: number;
+      readonly workflow: TangledApi.TangledPipeline["workflows"][number];
+    }
+  >();
+  for (const pipeline of pipelines) {
+    const at = epochOf(pipeline.createdAt);
+    for (const workflow of pipeline.workflows) {
+      const kept = newest.get(workflow.name);
+      if (kept === undefined || at > kept.at || (at === kept.at && pipeline.id > kept.pipeline.id))
+        newest.set(workflow.name, { pipeline, at, workflow });
+    }
+  }
+  const page = [repository.owner, repository.name].map(encodeURIComponent).join("/");
+  return sortChecks(
+    [...newest.values()]
+      .filter(({ workflow }) => workflow.name.trim() !== "")
+      .map(({ pipeline, workflow }) => ({
+        name: workflow.name.trim(),
+        // A status Tangled adds later is taken as still going, as Forgejo's driver does.
+        status: CHECK_STATUS[workflow.status] ?? "pending",
+        description:
+          workflow.status === "failed"
+            ? workflow.error?.trim() || null
+            : (CHECK_DESCRIPTION[workflow.status] ?? null),
+        url: `https://${Tangled.TANGLED_HOST}/${page}/pipelines/${encodeURIComponent(pipeline.id)}/workflow/${encodeURIComponent(workflow.name)}`,
+        nativeId: checkId({
+          spindle: repository.spindle,
+          repoDid: repository.repoDid,
+          commit,
+          pipeline: pipeline.id,
+          workflow: workflow.name,
+        }),
+      })),
+  );
+}
 
 const CAPABILITIES: PullRequestCapabilities = {
   diff: true,
@@ -79,6 +204,7 @@ const actor = (login: string): PullRequestActor => ({ login, name: null, avatarU
 export const make = Effect.gen(function* () {
   const api = yield* TangledApi.TangledApi;
   const host = yield* SourceControlHost.SourceControlHost;
+  const socket = yield* SpindleLogs.SpindleSocket;
 
   const failure = (
     operation: string,
@@ -181,6 +307,142 @@ export const make = Effect.gen(function* () {
     return { repository, ticket, state, targetBranch: ticket.targetBranch, patch };
   });
 
+  /**
+   * Each head's checks, from one request to the repository's spindle. A repository with no
+   * spindle has none; a spindle that cannot answer leaves every head unknown (absent), never
+   * failing the read that wanted them.
+   */
+  const checksOf = (
+    repository: TangledApi.TangledRepository,
+    heads: ReadonlyArray<string>,
+  ): Effect.Effect<ReadonlyMap<string, ReadonlyArray<ProviderCheck>>> => {
+    const { spindle } = repository;
+    if (heads.length === 0) return Effect.succeed(new Map());
+    if (spindle === null) return Effect.succeed(new Map(heads.map((head) => [head, []])));
+    const withSpindle = { ...repository, spindle };
+    return api.pipelines(withSpindle, heads).pipe(
+      Effect.map(
+        (found) =>
+          new Map(
+            [...found].map(([head, pipelines]) => [
+              head,
+              pipelineChecks(withSpindle, head, pipelines),
+            ]),
+          ),
+      ),
+      Effect.catch((cause) =>
+        Effect.logWarning("Tangled pipelines unavailable", {
+          spindle,
+          detail: cause.detail,
+        }).pipe(Effect.as(new Map<string, ReadonlyArray<ProviderCheck>>())),
+      ),
+    );
+  };
+
+  const checksStateOf = (checks: ReadonlyArray<ProviderCheck> | undefined) =>
+    checks === undefined ? {} : { checksState: rollupCheckStatuses(checks.map((c) => c.status)) };
+
+  const logOf = Effect.fn("TangledPullRequestProvider.logOf")(function* (
+    repository: TangledApi.TangledRepository,
+    check: ProviderCheckReference,
+    tailLines: number,
+  ) {
+    const said = (
+      detail: string,
+      log: string | null = null,
+      truncated = false,
+    ): ProviderCheckLog => ({
+      name: check.name,
+      url: check.url,
+      log,
+      truncated,
+      detail,
+    });
+    const ref = parseCheckId(check.nativeId);
+    if (ref === null) return said("This check is not a Tangled pipeline's workflow.");
+    // Only the spindle the repository itself names is ever asked, whatever the id says.
+    if (
+      repository.spindle === null ||
+      ref.spindle !== repository.spindle ||
+      ref.repoDid !== repository.repoDid
+    )
+      return said(`This check is not one of ${repository.owner}/${repository.name}'s pipelines.`);
+    const spindle = ref.spindle;
+    const run = yield* api.pipelines({ ...repository, spindle }, [ref.commit]).pipe(
+      Effect.map((found) =>
+        found
+          .get(ref.commit)
+          ?.find((pipeline) => pipeline.id === ref.pipeline)
+          ?.workflows.find((workflow) => workflow.name === ref.workflow),
+      ),
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (run?.status === "blocked")
+      return said("The workflow is waiting for approval on Tangled, so it has no log yet.");
+    if (run?.status === "pending") return said("The workflow has not started yet.");
+    const query = new URLSearchParams({
+      repo: ref.repoDid,
+      pipeline: ref.pipeline,
+      workflows: ref.workflow,
+    });
+    const chunks: Array<string> = [];
+    let endsInNewline = true;
+    let bytes = 0;
+    const heard: { refusal: string | null } = { refusal: null };
+    const onFrame = (frame: Uint8Array) => {
+      bytes += frame.length;
+      if (bytes > LOG_MAX_BYTES) return false;
+      const parsed = SpindleLogs.parseLogFrame(frame);
+      if (parsed?.type === "error") heard.refusal = parsed.error;
+      const rendered = parsed === null ? null : SpindleLogs.renderLogFrame(parsed, endsInNewline);
+      if (rendered) {
+        chunks.push(rendered);
+        endsInNewline = rendered.endsWith("\n");
+      }
+      return true;
+    };
+    const ended = yield* socket
+      .read(`wss://${spindle}/xrpc/org.tangled.ci.subscribePipelineLogs?${query}`, onFrame)
+      .pipe(
+        Effect.timeoutOption(LOG_WAIT),
+        Effect.map((end) => ({ end })),
+        Effect.catch((cause) => Effect.succeed({ failed: cause.detail })),
+      );
+    const text = chunks.join("");
+    if ("failed" in ended) {
+      yield* Effect.logWarning("Tangled log unavailable", { spindle, detail: ended.failed });
+      return said(`Could not read the log from ${spindle}.`);
+    }
+    const end = Option.getOrUndefined(ended.end);
+    if (text === "") {
+      if (heard.refusal !== null) return said(`${spindle} answered ${heard.refusal}.`);
+      if (end === undefined) return said(`No log arrived from ${spindle} in time.`);
+      if (!end.opened)
+        return said(
+          `${spindle} did not serve this workflow's log. It may be unreachable, or the run gone.`,
+        );
+      return said("The workflow wrote no log.");
+    }
+    const tail = tailLogLines(text, tailLines);
+    if (end?.stopped) return said("The log is too large; this is from its start.", tail.log, true);
+    if (end === undefined) {
+      const finished = run !== undefined && TangledApi.SETTLED_WORKFLOW.has(run.status);
+      // A running workflow's log is whole so far; a finished one cut off here is not.
+      return finished
+        ? said("The log took too long to arrive; this is from its start.", tail.log, true)
+        : said("The workflow is still running; this is its log so far.", tail.log, tail.truncated);
+    }
+    if (end.code !== 1000)
+      return said(`${spindle} broke off the log; this is what arrived.`, tail.log, true);
+    return {
+      name: check.name,
+      url: check.url,
+      log: tail.log,
+      truncated: tail.truncated,
+      detail: null,
+    };
+  });
+
   const toChangeRequest = (
     repository: TangledApi.TangledRepository,
     fields: {
@@ -275,18 +537,18 @@ export const make = Effect.gen(function* () {
   const matchingRemote = (cwd: string, repository: TangledApi.TangledRepository) =>
     host.git.resolvePrimaryRemoteName(cwd).pipe(
       Effect.flatMap((remote) =>
-        host.git
-          .readConfigValue(cwd, `remote.${remote}.url`)
-          .pipe(
-            Effect.map((url) =>
-              url !== null &&
-              recognizeRemoteWith(Tangled.definition, url) !== null &&
-              repositoryFromRemoteUrl(url)?.toLowerCase() ===
-                `${repository.owner}/${repository.name}`.toLowerCase()
-                ? remote
-                : null,
-            ),
+        host.git.readConfigValue(cwd, `remote.${remote}.url`).pipe(
+          Effect.map((url) =>
+            url !== null &&
+            // Tangled's own hosts, or the very knot the repository record names.
+            (recognizeRemoteWith(Tangled.definition, url) !== null ||
+              knotProbeHost(url) === repository.knot.toLowerCase()) &&
+            repositoryFromRemoteUrl(url)?.toLowerCase() ===
+              `${repository.owner}/${repository.name}`.toLowerCase()
+              ? remote
+              : null,
           ),
+        ),
       ),
       Effect.orElseSucceed(() => null),
     );
@@ -593,8 +855,8 @@ export const make = Effect.gen(function* () {
               [api.latestPatch(repository.repoDid, number, state !== "open"), loginOf(item.author)],
               { concurrency: 2 },
             ).pipe(
-              Effect.map(([patch, login]) =>
-                toChangeRequest(repository, {
+              Effect.map(([patch, login]) => {
+                const summary = toChangeRequest(repository, {
                   number,
                   title: item.value.title.text,
                   state,
@@ -602,13 +864,25 @@ export const make = Effect.gen(function* () {
                   createdAt: item.value.createdAt,
                   author: login,
                   patch,
-                }),
-              ),
+                });
+                return summary === null
+                  ? null
+                  : { summary, head: Option.getOrUndefined(patch)?.head.oid };
+              }),
             ),
           { concurrency: 4 },
         ).pipe(Effect.mapError(fromApi(operation)));
+        const listed = items.filter((item) => item !== null);
+        // The whole page's heads go to the spindle in one request, not one per pull request.
+        const checks = yield* checksOf(
+          repository,
+          listed.flatMap(({ head }) => (head === undefined ? [] : [head])),
+        );
         return {
-          items: items.filter((item) => item !== null),
+          items: listed.map(({ summary, head }) => ({
+            ...summary,
+            ...checksStateOf(head === undefined ? undefined : checks.get(head)),
+          })),
           truncated: page.cursor !== null,
           continues: page.cursor !== null,
           ...(page.cursor === null ? {} : { resumeAfter: page.cursor }),
@@ -635,7 +909,7 @@ export const make = Effect.gen(function* () {
           `Pull request #${input.number} was opened from a patch, not a pushed branch, which T3 Code cannot show yet.`,
         );
       // The knot answers only for commits it holds, which a fork's are not.
-      const [stats, viewerSignedIn, mergeability] = yield* Effect.all(
+      const [stats, viewerSignedIn, mergeability, checked] = yield* Effect.all(
         [
           api
             .diffStats(pull.repository, patch.base.oid, patch.head.oid)
@@ -644,9 +918,11 @@ export const make = Effect.gen(function* () {
           pull.state === "open"
             ? mergeabilityOf(pull.repository, pull.targetBranch, patch)
             : Effect.succeed("unknown" as const),
+          checksOf(pull.repository, [patch.head.oid]),
         ],
-        { concurrency: 3 },
+        { concurrency: 4 },
       );
+      const checks = checked.get(patch.head.oid);
       const detail: ProviderChangeRequestDetail = {
         ...summary,
         additions: stats?.insertions ?? 0,
@@ -657,12 +933,35 @@ export const make = Effect.gen(function* () {
         mergedAt: null,
         closedAt: null,
         reviewers: [],
-        checks: [],
+        checks: checks ?? [],
+        ...checksStateOf(checks),
         mergeability,
         mergeCapabilities: pull.state === "open" ? ALL_MERGES : NO_MERGE,
         viewerPermissions: permissionsOf(pull.state, viewerSignedIn),
       };
       return detail;
+    }),
+
+    getChangeRequestChecks: Effect.fn("TangledPullRequestProvider.getChangeRequestChecks")(
+      function* (input) {
+        const pull = yield* readPull("getChangeRequestChecks", input);
+        const head = Option.getOrUndefined(pull.patch)?.head.oid;
+        const checks =
+          head === undefined ? undefined : (yield* checksOf(pull.repository, [head])).get(head);
+        return { state: pull.state, checks: checks ?? [] };
+      },
+    ),
+
+    // A refresh asks the spindle again, so a retried pipeline shows without waiting.
+    forgetChangeRequestReads: (scope) => api.forgetPipelines(scope?.repository.trim()),
+
+    getCheckLogs: Effect.fn("TangledPullRequestProvider.getCheckLogs")(function* (input) {
+      const repository = yield* repositoryOf("getCheckLogs", input);
+      return yield* Effect.forEach(
+        input.checks,
+        (check) => logOf(repository, check, input.tailLines),
+        { concurrency: LOG_CONCURRENCY },
+      );
     }),
 
     getChangeRequestActivity: Effect.fn("TangledPullRequestProvider.getChangeRequestActivity")(
