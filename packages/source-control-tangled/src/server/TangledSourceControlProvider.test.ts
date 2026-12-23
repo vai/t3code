@@ -113,7 +113,12 @@ function setup(options: {
           ? json({ name: "feature", hash: HEAD })
           : json({ error: "BranchNotFound", message: "branch not found" }, 404);
       case `${PDS}/xrpc/com.atproto.server.createSession`:
-        return json({ accessJwt: "access-jwt", did: USER_DID, handle: "vai.noetic.work" });
+        return json({
+          accessJwt: "access-jwt",
+          refreshJwt: "refresh-jwt",
+          did: USER_DID,
+          handle: "vai.noetic.work",
+        });
       case `${PDS}/xrpc/com.atproto.server.getServiceAuth`:
         return json({ token: `service-${param("lxm")}` });
       case `${KNOT}/xrpc/com.atproto.repo.createRecord`:
@@ -344,7 +349,7 @@ describe("TangledSourceControlProvider", () => {
       assert.strictEqual(failure.reason, "invalid");
       assert.strictEqual(
         failure.detail,
-        "Tangled did not take the branch's changes: head not found",
+        "Tangled did not take the branch's changes: knot1.tangled.sh answered InvalidRequest.",
       );
       const deleted = writes().at(-1);
       assert.strictEqual(deleted?.url.pathname, "/xrpc/com.atproto.repo.deleteRecord");

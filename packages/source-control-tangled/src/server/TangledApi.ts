@@ -1,4 +1,5 @@
 import { SourceControlFailureReason } from "@t3tools/contracts";
+import { retryAtFromHeader } from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import { transportSafeSourceControlErrorValue } from "@t3tools/source-control-core/server/SourceControlProvider";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
@@ -12,6 +13,7 @@ import * as Option from "effect/Option";
 import * as Random from "effect/Random";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -22,7 +24,10 @@ const WEB_ORIGIN = "https://tangled.org";
 const ATTESTATION = "org.tangled.graph.attestation";
 const TIMEOUT = Duration.seconds(20);
 const NO_REDIRECT: RequestInit = { redirect: "manual" };
-const SESSION_LIFE = Duration.minutes(5);
+/** A password the account's server refused is not offered again for this long. */
+const REFUSED_SIGN_IN_HOLD = Duration.minutes(15);
+/** How long a limited sign-in waits when the server names no reset. */
+const LIMITED_SIGN_IN_HOLD = Duration.minutes(5);
 const SERVICE_TOKEN_LIFE_SECONDS = 60;
 const TICKET = "org.tangled.track.ticket";
 
@@ -32,8 +37,14 @@ export class TangledApiError extends Schema.TaggedError<TangledApiError>()("Tang
   reason: Schema.optional(SourceControlFailureReason),
   /** XRPC's error name, as `RecordNotFound`. */
   error: Schema.optional(Schema.String),
-  /** Plain English. Upstream text in it went through `transportSafeSourceControlErrorValue`. */
+  /** Plain English, naming the host; from upstream only the error's name, never its text. */
   detail: Schema.String,
+  /** When a rate limit lifts, in epoch milliseconds. */
+  retryAt: Schema.optional(Schema.Number),
+  /** Set when T3 Code keeps this limit itself, so the caller must not pause the whole host. */
+  rateLimitResource: Schema.optional(Schema.String),
+  /** How long a remembered sign-in failure is served from memory, in milliseconds. */
+  holdMs: Schema.optional(Schema.Number),
 }) {
   override get message(): string {
     return `Tangled ${this.operation} failed: ${this.detail}`;
@@ -141,6 +152,7 @@ const Branch = Schema.Struct({ name: Schema.String, hash: Schema.String });
 const BranchList = Schema.Struct({ defaultBranch: Schema.optional(Schema.String) });
 const Session = Schema.Struct({
   accessJwt: Schema.String,
+  refreshJwt: Schema.String,
   did: Schema.String,
   handle: Schema.String,
 });
@@ -311,7 +323,7 @@ const reasonFor = (
     return "unauthenticated";
   if (status === 403) return "forbidden";
   if (status === 404 || (error !== undefined && /NotFound$/u.test(error))) return "not-found";
-  if (status === 429) return "rate-limited";
+  if (status === 429 || error === "RateLimitExceeded") return "rate-limited";
   if (status === 400) return "invalid";
   if (status === 502 || status === 503 || status === 504) return "unreachable";
   return undefined;
@@ -342,6 +354,53 @@ const knotDid = (knot: string) =>
     .replace(/\/+$/u, "")
     .replace(":", "%3A")}`;
 
+/** The same failure, retold: the host turned the call down, whatever its own words. */
+const refused = (cause: TangledApiError, detail: string) =>
+  new TangledApiError({
+    operation: cause.operation,
+    status: cause.status,
+    reason: "forbidden",
+    ...(cause.error === undefined ? {} : { error: cause.error }),
+    detail,
+  });
+
+const hostOf = (url: string) => URL.parse(url)?.host ?? "Tangled";
+
+const BLUESKY_HINT =
+  " For a Bluesky account, make an app password in Bluesky's settings (Tangled itself signs in without one).";
+
+/** A sign-in failure in the reader's words, held for as long as asking again is pointless. */
+function signInFailure(cause: TangledApiError, pds: string, handle: string): TangledApiError {
+  const bluesky = pds === "bsky.social" || pds.endsWith(".bsky.network");
+  if (cause.reason === "rate-limited") {
+    const retryAt = cause.retryAt ?? 0;
+    const until = DateTime.make(retryAt).pipe(
+      Option.map(DateTime.formatIso),
+      Option.getOrElse(() => "later"),
+    );
+    return new TangledApiError({
+      operation: "createSession",
+      status: cause.status,
+      reason: "rate-limited",
+      ...(cause.error === undefined ? {} : { error: cause.error }),
+      detail: `${pds} is limiting sign-ins for ${handle} until ${until}.`,
+      retryAt,
+      rateLimitResource: `sign-in at ${pds}`,
+      holdMs: cause.holdMs,
+    });
+  }
+  if (cause.reason === "unauthenticated" || cause.status === 401)
+    return new TangledApiError({
+      operation: "createSession",
+      status: cause.status,
+      reason: "unauthenticated",
+      ...(cause.error === undefined ? {} : { error: cause.error }),
+      detail: `${pds} did not accept the app password for ${handle}.${bluesky ? BLUESKY_HINT : ""} Check Settings → Source control & issues → Tangled.`,
+      holdMs: Duration.toMillis(REFUSED_SIGN_IN_HOLD),
+    });
+  return cause;
+}
+
 /** @public */
 export const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
@@ -350,13 +409,18 @@ export const make = Effect.gen(function* () {
     readonly operation: string;
     readonly url: string;
     readonly body?: unknown;
+    /** A POST with no body, as `refreshSession` is. */
+    readonly post?: boolean;
     readonly token?: Redacted.Redacted<string>;
     readonly accept?: string;
   }) {
     yield* Effect.annotateCurrentSpan({ "tangled.operation": input.operation });
-    let request = (input.body === undefined ? HttpClientRequest.get : HttpClientRequest.post)(
-      input.url,
-    ).pipe(
+    const host = hostOf(input.url);
+    let request = (
+      input.body === undefined && input.post !== true
+        ? HttpClientRequest.get
+        : HttpClientRequest.post
+    )(input.url).pipe(
       HttpClientRequest.setHeaders({
         accept: input.accept ?? "application/json",
         "user-agent": "t3code",
@@ -367,7 +431,9 @@ export const make = Effect.gen(function* () {
     if (input.body !== undefined) request = HttpClientRequest.bodyJsonUnsafe(request, input.body);
     const reply = yield* httpClient.execute(request).pipe(
       Effect.flatMap((response) =>
-        response.text.pipe(Effect.map((text) => ({ status: response.status, text }))),
+        response.text.pipe(
+          Effect.map((text) => ({ status: response.status, headers: response.headers, text })),
+        ),
       ),
       Effect.timeout(TIMEOUT),
       // Client spans expose query strings carrying branch names.
@@ -376,8 +442,9 @@ export const make = Effect.gen(function* () {
       Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT),
       // Only the failure's kind is kept: the request carries the password or a token.
       Effect.tapError((failure) =>
-        Effect.logDebug("Tangled request failed", {
+        Effect.logWarning("Tangled request failed", {
           operation: input.operation,
+          host,
           failure: failure._tag,
         }),
       ),
@@ -387,25 +454,39 @@ export const make = Effect.gen(function* () {
             operation: input.operation,
             status: null,
             reason: "unreachable",
-            detail: "Could not reach Tangled.",
+            detail: `Could not reach ${host}.`,
           }),
       ),
     );
     if (reply.status >= 200 && reply.status < 300) return reply.text;
-    const problem = Option.getOrUndefined(decodeProblem(reply.text));
-    const upstream = problem?.message ?? problem?.error;
-    const reason = reasonFor(reply.status, problem?.error);
+    // Only the error's name is kept: its text can quote what was sent.
+    const name = Option.getOrUndefined(decodeProblem(reply.text))?.error;
+    const error = name === undefined ? undefined : transportSafeSourceControlErrorValue(name);
+    const reason = reasonFor(reply.status, name);
+    const log = reply.status === 404 ? Effect.logDebug : Effect.logWarning;
+    yield* log("Tangled request refused", {
+      operation: input.operation,
+      host,
+      status: reply.status,
+      error: error ?? null,
+    });
+    const now = yield* Clock.currentTimeMillis;
+    // `ratelimit-reset` is epoch seconds (atproto's servers); `retry-after` seconds or a date.
+    const reset = Number(reply.headers["ratelimit-reset"]);
+    const retryAt =
+      reason !== "rate-limited"
+        ? undefined
+        : Number.isSafeInteger(reset) && reset * 1_000 > now
+          ? reset * 1_000
+          : (retryAtFromHeader(reply.headers["retry-after"], now) ??
+            now + Duration.toMillis(LIMITED_SIGN_IN_HOLD));
     return yield* new TangledApiError({
       operation: input.operation,
       status: reply.status,
       ...(reason === undefined ? {} : { reason }),
-      ...(problem?.error === undefined
-        ? {}
-        : { error: transportSafeSourceControlErrorValue(problem.error) }),
-      detail:
-        upstream === undefined || upstream.trim() === ""
-          ? `Tangled answered HTTP ${reply.status}.`
-          : transportSafeSourceControlErrorValue(upstream),
+      ...(error === undefined ? {} : { error }),
+      ...(retryAt === undefined ? {} : { retryAt, holdMs: Math.max(0, retryAt - now) }),
+      detail: `${host} answered ${error ?? `HTTP ${reply.status}`}.`,
     });
   });
 
@@ -502,6 +583,11 @@ export const make = Effect.gen(function* () {
 
   const sessionKey = (credential: TangledCredential) =>
     `${credential.handle}\n${Redacted.value(credential.password)}`;
+  /**
+   * One session per handle and password, kept while it is good: an expired one is refreshed,
+   * never signed in again on a timer. A refused or limited sign-in is remembered (its `holdMs`)
+   * and served from memory, so polling never asks the account's server again until it may.
+   */
   const sessions = yield* Cache.makeWith(
     (key: string) =>
       Effect.gen(function* () {
@@ -512,16 +598,58 @@ export const make = Effect.gen(function* () {
           operation: "createSession",
           url: xrpc(identity.pds, "com.atproto.server.createSession", {}),
           body: { identifier: handle, password: key.slice(split + 1) },
-        });
+        }).pipe(Effect.mapError((cause) => signInFailure(cause, hostOf(identity.pds), handle)));
       }),
     {
       capacity: 8,
-      timeToLive: (exit) => (Exit.isSuccess(exit) ? SESSION_LIFE : Duration.zero),
+      timeToLive: (exit) =>
+        Exit.isSuccess(exit)
+          ? Duration.infinity
+          : Option.match(Exit.findErrorOption(exit), {
+              onNone: () => Duration.zero,
+              onSome: (error) =>
+                error.holdMs === undefined ? Duration.zero : Duration.millis(error.holdMs),
+            }),
     },
   );
   const session = (credential: TangledCredential) => Cache.get(sessions, sessionKey(credential));
+  const renewing = yield* Semaphore.make(1);
 
-  /** Calls the account's own server; a session it has since expired is signed in again, once. */
+  /**
+   * A session the server says has expired: refreshed with its refresh token, and signed in again
+   * with the password only when the refresh is refused. Concurrent callers share one renewal.
+   */
+  const renew = Effect.fn("TangledApi.renew")(function* (
+    credential: TangledCredential,
+    pds: string,
+    stale: TangledSession,
+  ) {
+    const key = sessionKey(credential);
+    const held = yield* Cache.getOption(sessions, key).pipe(Effect.orElseSucceed(Option.none));
+    if (Option.isSome(held) && held.value.accessJwt !== stale.accessJwt) return held.value;
+    const refreshed = yield* call(decodeSession, {
+      operation: "refreshSession",
+      url: xrpc(pds, "com.atproto.server.refreshSession", {}),
+      post: true,
+      token: Redacted.make(stale.refreshJwt),
+    }).pipe(
+      // Only a refused refresh falls back to the password; an unreachable server is not asked.
+      Effect.asSome,
+      Effect.catchIf(
+        (error) =>
+          error.reason === "unauthenticated" || error.status === 400 || error.status === 401,
+        () => Effect.succeed(Option.none<TangledSession>()),
+      ),
+    );
+    if (Option.isSome(refreshed)) {
+      yield* Cache.set(sessions, key, refreshed.value);
+      return refreshed.value;
+    }
+    yield* Cache.invalidate(sessions, key);
+    return yield* session(credential);
+  });
+
+  /** Calls the account's own server; a session it says has expired is renewed, once. */
   const asAccount = Effect.fn("TangledApi.asAccount")(function* <A>(
     credential: TangledCredential,
     use: (
@@ -533,14 +661,12 @@ export const make = Effect.gen(function* () {
     const identity = yield* Cache.get(identities, credential.handle);
     const ask = (signedIn: TangledSession) =>
       use(identity.pds, signedIn, Redacted.make(signedIn.accessJwt));
-    return yield* ask(yield* session(credential)).pipe(
+    const current = yield* session(credential);
+    return yield* ask(current).pipe(
       Effect.catchIf(
         (error) => error.reason === "unauthenticated",
         () =>
-          Cache.invalidate(sessions, sessionKey(credential)).pipe(
-            Effect.andThen(session(credential)),
-            Effect.flatMap(ask),
-          ),
+          renewing.withPermit(renew(credential, identity.pds, current)).pipe(Effect.flatMap(ask)),
       ),
     );
   });
@@ -645,7 +771,14 @@ export const make = Effect.gen(function* () {
       lxm: input.nsid,
       url: xrpc(knotOrigin(input.repository), input.nsid, {}),
       body: input.body,
-    });
+    }).pipe(
+      // The knot turning down its token is no sign-in problem: the account's session stands.
+      Effect.mapError((cause) =>
+        cause.operation === input.operation && (cause.status === 401 || cause.status === 403)
+          ? refused(cause, `${input.repository.knot} refused the write.`)
+          : cause,
+      ),
+    );
 
   const unclaimed = (cause: TangledApiError) =>
     new TangledApiError({
@@ -774,7 +907,13 @@ export const make = Effect.gen(function* () {
         lxm: "org.tangled.git.receivePack",
         url: xrpc(INDEX_ORIGIN, "org.tangled.temp.git.mergeCommit", {}),
         body: input.body,
-      });
+      }).pipe(
+        Effect.mapError((cause) =>
+          cause.operation === "mergeCommit" && cause.status === 401
+            ? refused(cause, "Tangled did not accept the merge token.")
+            : cause,
+        ),
+      );
     }),
     forgetLatestPatch: Effect.fn("TangledApi.forgetLatestPatch")(function* (repoDid, number) {
       yield* Cache.invalidate(settledPatches, `${repoDid}\n${number}`);

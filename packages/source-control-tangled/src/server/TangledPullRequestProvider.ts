@@ -85,12 +85,14 @@ export const make = Effect.gen(function* () {
     detail: string,
     reason: PullRequestProviderError["reason"] = "failed",
     cause?: unknown,
+    limit: { readonly retryAt?: number; readonly rateLimitResource?: string } = {},
   ) =>
     new PullRequestProviderError({
       provider: KIND,
       operation,
       reason,
       detail,
+      ...limit,
       ...(cause === undefined ? {} : { cause }),
     });
 
@@ -107,6 +109,14 @@ export const make = Effect.gen(function* () {
           ? cause.reason
           : "failed",
         cause,
+        cause.reason === "rate-limited"
+          ? {
+              ...(cause.retryAt === undefined ? {} : { retryAt: cause.retryAt }),
+              ...(cause.rateLimitResource === undefined
+                ? {}
+                : { rateLimitResource: cause.rateLimitResource }),
+            }
+          : {},
       );
 
   const repositoryOf = (operation: string, input: ProviderRepositoryRef) => {
@@ -234,8 +244,12 @@ export const make = Effect.gen(function* () {
     editChangeRequest: false,
   });
 
+  // Writes are offered only with a session in hand; a refused or limited sign-in is remembered,
+  // so asking here costs no sign-in.
   const signedIn = savedCredential(host).pipe(
-    Effect.map((credential) => credential !== null),
+    Effect.flatMap((credential) =>
+      credential === null ? Effect.succeed(false) : api.session(credential).pipe(Effect.as(true)),
+    ),
     Effect.orElseSucceed(() => false),
   );
 
@@ -502,11 +516,7 @@ export const make = Effect.gen(function* () {
       );
     if (cause.error === "PushRejected")
       return said(`${branch} moved while merging. Refresh and try again.`);
-    if (cause.reason === "unauthenticated")
-      return said(
-        `Tangled refused the saved handle and app password. Check them in ${SETTINGS_PATH}.`,
-        "unauthenticated",
-      );
+    if (cause.operation === "createSession") return fromApi("merge")(cause);
     if (cause.reason === "forbidden")
       return said(
         `Tangled did not let this account merge into ${repository.owner}/${repository.name}.`,
@@ -541,17 +551,7 @@ export const make = Effect.gen(function* () {
           `Tangled pull requests are listed for an account. ${SIGN_IN}`,
           "unauthenticated",
         );
-      const session = yield* api
-        .session(credential)
-        .pipe(
-          Effect.mapError(
-            fromApi("getViewer", (cause) =>
-              cause.reason === "unauthenticated"
-                ? `Tangled refused the saved handle and app password. Check them in ${SETTINGS_PATH}.`
-                : cause.detail,
-            ),
-          ),
-        );
+      const session = yield* api.session(credential).pipe(Effect.mapError(fromApi("getViewer")));
       return session.handle;
     }),
 
