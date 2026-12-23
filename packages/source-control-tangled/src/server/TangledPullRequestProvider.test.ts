@@ -8,6 +8,7 @@ import { DEFAULT_SERVER_SETTINGS, GitCommandError } from "@t3tools/contracts";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
@@ -16,6 +17,8 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import * as TangledSourceControlProvider from "./TangledSourceControlProvider.ts";
 import * as TangledApi from "./TangledApi.ts";
 import * as TangledPullRequestProvider from "./TangledPullRequestProvider.ts";
+import { REAL_FRAMES } from "./spindleLogFrames.fixture.ts";
+import * as SpindleLogs from "./spindleLogs.ts";
 
 const OWNER_DID = "did:plc:5duz24vzmrhqjgdaqki4l4wd";
 const USER_DID = "did:plc:ta6ioft6v3uh3vssrvboldcx";
@@ -30,6 +33,53 @@ const FIRST = "87f96b4a80404131f528ea9066af07d6d37b4ffc";
 const CHANGE = "d10f2625151f36f3999cd693ad4d530d6c4af323";
 const TIP = "56e0484bb29f7179a0ff5a1c3e1b7d2c9a8f0e11";
 const ref = { cwd: "/elsewhere", repository: "noetic.work/cozysky", host: "tangled.org" };
+const SPINDLE = "building.example.test";
+
+/** queryPipelines as building.noetic.work answered it on 2026-12-23, trimmed and varied. */
+const workflow = (name: string, status: string, error?: string) => ({
+  id: name,
+  name,
+  status,
+  definition: { id: name, name, triggers: ["org.tangled.event.push"] },
+  startedAt: "2026-12-23T13:05:46.820807725+02:00",
+  ...(error === undefined ? {} : { error }),
+});
+const PIPELINES = {
+  pipelines: [
+    {
+      commit: HEAD,
+      createdAt: "2026-12-23T13:05:43+02:00",
+      id: "3n5dgdavrdy22",
+      repo: REPO_DID,
+      trigger: { $type: "org.tangled.event.pullRequest", action: "synchronize" },
+      workflows: [workflow("check.yml", "success")],
+    },
+    {
+      commit: HEAD,
+      createdAt: "2026-12-23T13:05:43+02:00",
+      id: "3n5dgdbn2mc22",
+      repo: REPO_DID,
+      trigger: { $type: "org.tangled.event.push", ref: "refs/heads/op/blood" },
+      workflows: [
+        workflow("check.yml", "failed", "The step exited with code 128."),
+        workflow("dev.yml", "blocked"),
+      ],
+    },
+    {
+      commit: HEAD,
+      createdAt: "2026-12-22T16:38:00+02:00",
+      id: "3n5bbpwtgb722",
+      repo: REPO_DID,
+      trigger: { $type: "org.tangled.ci.trigger.manual" },
+      workflows: [
+        workflow("check.yml", "running"),
+        workflow("lint.yml", "running"),
+        workflow("e2e.yml", "timeout"),
+      ],
+    },
+  ],
+  total: 3,
+};
 const ticket = (number: number) => `at://${REPO_DID}/org.tangled.track.ticket/${number}`;
 
 const diffOf = (path: string, line: string) =>
@@ -94,6 +144,15 @@ function setup(options: {
   readonly createSession?: (body: { readonly password?: string }) => Response;
   /** The first access token is said to have expired, once. */
   readonly expireOnce?: boolean;
+  /** The repository record's spindle. */
+  readonly spindle?: string;
+  /** The spindle's pipelines answer, or a failure. */
+  readonly pipelines?: (url: URL) => Response;
+  /** A log subscription: its frames and how it ends; null never ends. */
+  readonly logs?: (url: URL) => {
+    readonly frames: ReadonlyArray<Uint8Array>;
+    readonly end: SpindleLogs.SpindleSocketEnd | null;
+  };
 }) {
   const pds = options.pds ?? PDS;
   let expired = false;
@@ -120,7 +179,10 @@ function setup(options: {
         return json({
           uri: `at://${REPO_DID}/org.tangled.repo.manifest/self`,
           knot: "knot1.tangled.sh",
+          ...(options.spindle === undefined ? {} : { value: { spindle: options.spindle } }),
         });
+      case "https://building.example.test/xrpc/org.tangled.ci.queryPipelines":
+        return options.pipelines?.(url) ?? json({ pipelines: [], total: 0 });
       case "https://api.tangled.org/xrpc/org.tangled.repo.listPulls":
         return param("cursor") === "0006634547565f40"
           ? json({ items: [pull(24, "closed", USER_DID)] })
@@ -277,8 +339,27 @@ function setup(options: {
     Effect.fail(
       new GitCommandError({ operation, command: "git", cwd: ref.cwd, detail: "not a repository" }),
     );
-  const layer = Layer.merge(
+  const sockets: Array<URL> = [];
+  const socket = Layer.succeed(
+    SpindleLogs.SpindleSocket,
+    SpindleLogs.SpindleSocket.of({
+      read: (address, onFrame) =>
+        Effect.suspend(() => {
+          const url = new URL(address);
+          sockets.push(url);
+          const answer = options.logs?.(url) ?? {
+            frames: [],
+            end: { code: 1006, opened: false, stopped: false },
+          };
+          for (const frame of answer.frames)
+            if (!onFrame(frame)) return Effect.succeed({ code: 1000, opened: true, stopped: true });
+          return answer.end === null ? Effect.never : Effect.succeed(answer.end);
+        }),
+    }),
+  );
+  const layer = Layer.mergeAll(
     api,
+    socket,
     TestSourceControlHost.layer({
       settings,
       git: {
@@ -289,7 +370,7 @@ function setup(options: {
   );
   const writes = () =>
     sent.filter((request) => request.method === "POST" || request.authorization !== undefined);
-  return { sent, writes, layer, api };
+  return { sent, writes, layer, api: Layer.merge(api, socket), sockets };
 }
 
 const provider = TangledPullRequestProvider.make;
@@ -297,6 +378,187 @@ const pathOf = (request: Sent | undefined) =>
   request === undefined ? undefined : `${request.url.origin}${request.url.pathname}`;
 
 describe("TangledPullRequestProvider", () => {
+  it.effect("reads the newest run of each workflow on the round's head as its checks", () => {
+    const { sent, layer } = setup({
+      spindle: `did:web:${SPINDLE}`,
+      pipelines: () => Response.json(PIPELINES),
+    });
+    const spindleCalls = () =>
+      sent.filter((request) => request.url.hostname === SPINDLE).map((request) => request.url);
+    return Effect.gen(function* () {
+      const tangled = yield* provider;
+      const detail = yield* tangled.getChangeRequest({ ...ref, number: 26 });
+      assert.deepStrictEqual(
+        detail.checks.map((check) => [check.name, check.status, check.description]),
+        [
+          // At the same second the later pipeline stands: the push's failure, not the pull's pass.
+          ["check.yml", "failure", "The step exited with code 128."],
+          ["e2e.yml", "failure", "Timed out."],
+          ["dev.yml", "pending", "Waiting for approval on Tangled."],
+          ["lint.yml", "pending", "Running."],
+        ],
+      );
+      assert.strictEqual(
+        detail.checks[0]?.url,
+        "https://tangled.org/noetic.work/cozysky/pipelines/3n5dgdbn2mc22/workflow/check.yml",
+      );
+      assert.strictEqual(detail.checksState, "failing");
+      const checks = yield* tangled.getChangeRequestChecks!({ ...ref, number: 26 });
+      assert.deepStrictEqual(checks, { state: "open", checks: detail.checks });
+      // Still running: kept a moment, so the two reads asked once.
+      const [asked] = spindleCalls();
+      assert.deepStrictEqual(
+        [
+          spindleCalls().length,
+          asked?.searchParams.get("repo"),
+          asked?.searchParams.getAll("commits"),
+        ],
+        [1, REPO_DID, [HEAD]],
+      );
+      // A refresh of another repository keeps them; one of this repository asks again.
+      yield* tangled.forgetChangeRequestReads!({ repository: "someone.else/project" });
+      yield* tangled.getChangeRequestChecks!({ ...ref, number: 26 });
+      assert.strictEqual(spindleCalls().length, 1);
+      yield* tangled.forgetChangeRequestReads!({ repository: "@noetic.work/CozySky", number: 26 });
+      yield* tangled.getChangeRequestChecks!({ ...ref, number: 26 });
+      assert.strictEqual(spindleCalls().length, 2);
+
+      // A listing asks once for the whole page's heads.
+      yield* tangled.forgetChangeRequestReads!();
+      const listed = yield* tangled.listChangeRequests({
+        ...ref,
+        state: "all",
+        involvement: "all",
+        viewer: "vai.noetic.work",
+        limit: 2,
+      });
+      assert.deepStrictEqual(
+        listed.items.map((item) => [item.number, item.checksState]),
+        [
+          [26, "failing"],
+          [25, "failing"],
+        ],
+      );
+      assert.strictEqual(spindleCalls().length, 3);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("shows no checks, and still the pull request, when the spindle is absent or down", () =>
+    Effect.gen(function* () {
+      const read = (options: Parameters<typeof setup>[0]) => {
+        const { sent, layer } = setup(options);
+        return provider.pipe(
+          Effect.flatMap((tangled) => tangled.getChangeRequest({ ...ref, number: 26 })),
+          Effect.map((detail) => ({
+            checks: detail.checks,
+            state: detail.checksState,
+            asked: sent.filter((request) => request.url.hostname === SPINDLE).length,
+          })),
+          Effect.provide(layer),
+        );
+      };
+      assert.deepStrictEqual(yield* read({}), { checks: [], state: null, asked: 0 });
+      // Only a public `did:web` names a spindle T3 Code asks.
+      assert.deepStrictEqual(yield* read({ spindle: "did:web:localhost" }), {
+        checks: [],
+        state: null,
+        asked: 0,
+      });
+      assert.deepStrictEqual(
+        yield* read({
+          spindle: `did:web:${SPINDLE}`,
+          pipelines: () => new Response("Bad Gateway", { status: 502 }),
+        }),
+        { checks: [], state: undefined, asked: 1 },
+      );
+    }),
+  );
+
+  it.effect("tails a workflow's log in steps, and only from the repository's own spindle", () => {
+    const { sockets, layer } = setup({
+      spindle: `did:web:${SPINDLE}`,
+      pipelines: () => Response.json(PIPELINES),
+      logs: (url) =>
+        url.searchParams.get("workflows") === "lint.yml"
+          ? { frames: REAL_FRAMES.slice(0, 2), end: null }
+          : { frames: REAL_FRAMES, end: { code: 1000, opened: true, stopped: false } },
+    });
+    return Effect.gen(function* () {
+      const tangled = yield* provider;
+      const { checks } = yield* tangled.getChangeRequestChecks!({ ...ref, number: 26 });
+      const named = (name: string) => checks.find((check) => check.name === name)!;
+      const forged = {
+        name: "check.yml",
+        url: null,
+        nativeId: named("check.yml").nativeId!.replace(SPINDLE, "evil.example.test"),
+      };
+      const reading = yield* tangled.getCheckLogs!({
+        ...ref,
+        checks: [
+          named("check.yml"),
+          named("dev.yml"),
+          named("lint.yml"),
+          forged,
+          { name: "other", url: null, nativeId: "12/34" },
+        ],
+        tailLines: 3,
+      }).pipe(Effect.forkChild);
+      // A running workflow's log never closes: what arrived is read once the wait is over.
+      yield* TestClock.adjust("11 seconds");
+      const logs = yield* Fiber.join(reading);
+      assert.deepStrictEqual(
+        logs.map((log) => [log.name, log.log, log.truncated, log.detail]),
+        [
+          [
+            "check.yml",
+            "==> import\nl10n-drafts: ar, ja\nERROR: Error loading GDExtension configuration file: 'res://addons/zatproto/zatproto.gdextension'.",
+            true,
+            null,
+          ],
+          [
+            "dev.yml",
+            null,
+            false,
+            "The workflow is waiting for approval on Tangled, so it has no log yet.",
+          ],
+          [
+            "lint.yml",
+            "==> microVM setup\nstarting microVM image nixos",
+            false,
+            "The workflow is still running; this is its log so far.",
+          ],
+          ["check.yml", null, false, "This check is not one of noetic.work/cozysky's pipelines."],
+          ["other", null, false, "This check is not a Tangled pipeline's workflow."],
+        ],
+      );
+      assert.deepStrictEqual(
+        sockets.map((url) => [
+          url.origin,
+          url.pathname,
+          url.searchParams.get("repo"),
+          url.searchParams.get("pipeline"),
+          url.searchParams.get("workflows"),
+        ]),
+        [
+          [
+            "wss://building.example.test",
+            "/xrpc/org.tangled.ci.subscribePipelineLogs",
+            REPO_DID,
+            "3n5dgdbn2mc22",
+            "check.yml",
+          ],
+          [
+            "wss://building.example.test",
+            "/xrpc/org.tangled.ci.subscribePipelineLogs",
+            REPO_DID,
+            "3n5bbpwtgb722",
+            "lint.yml",
+          ],
+        ],
+      );
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("lists pull requests page by page, merged as Tangled's completed", () => {
     const { sent, layer } = setup({});
     return Effect.gen(function* () {

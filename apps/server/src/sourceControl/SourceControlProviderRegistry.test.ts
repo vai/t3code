@@ -13,6 +13,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { DEFAULT_SERVER_SETTINGS, VcsProcessSpawnError } from "@t3tools/contracts";
 import type {
+  SourceControlApiDiscoverySpec,
   SourceControlCliDiscoverySpec,
   SourceControlManagedCliDiscoverySpec,
   SourceControlProviderDiscoverySpec,
@@ -219,6 +220,36 @@ it.effect("asks only the host that claims a remote to place it", () =>
     assert.strictEqual(handle.provider.kind, "forgejo");
     assert.deepStrictEqual(asked, ["forgejo"]);
   }).pipe(Effect.provideService(SpawnExecutableResolution, onPath)),
+);
+
+it.effect("routes an unknown remote to a hosting API that claims its server", () =>
+  Effect.gen(function* () {
+    const asked: Array<string> = [];
+    const api = (claims: string, answer: boolean): SourceControlApiDiscoverySpec => ({
+      type: "api",
+      kind: kind(claims),
+      label: claims,
+      installHint: "unused",
+      probeAuth: Effect.die("unused"),
+      refineUnknownRemote: ({ context }) =>
+        Effect.sync(() => {
+          asked.push(`${claims} ${context.provider.name}`);
+          return answer ? { kind: kind(claims), name: claims, baseUrl: "https://web.test" } : null;
+        }),
+    });
+    const registry = yield* makeRegistry({
+      remotes: [{ name: "origin", url: "git@knot.example.test:alice.test/project" }],
+      discovery: [api("github", false), api("forgejo", true)],
+    });
+
+    const handle = yield* registry.resolveHandle({ cwd: "/repo" });
+    yield* registry.resolveHandle({ cwd: "/elsewhere" });
+
+    assert.strictEqual(handle.provider.kind, "forgejo");
+    assert.strictEqual(handle.context?.provider.baseUrl, "https://web.test");
+    // A settled answer is kept for every checkout of that server.
+    assert.deepStrictEqual(asked, ["github knot.example.test", "forgejo knot.example.test"]);
+  }).pipe(Effect.provideService(SpawnExecutableResolution, () => undefined)),
 );
 
 it.effect("leaves an unknown remote at its server's address without running a missing CLI", () =>

@@ -66,4 +66,28 @@ describe("Tangled definition", () => {
       ),
     ).toEqual({ host: "tangled.org", repository: "noetic.work/cozysky", sha: "a".repeat(40) });
   });
+
+  it("keys a project on a knot of its own by its tangled.org address once placed there", () => {
+    const remoteUrl = "git@knot.example.test:noetic.work/cozysky";
+    const link = definition.parseChangeRequestUrl(
+      new URL("https://tangled.org/noetic.work/cozysky/pulls/26"),
+    )!;
+    const identity = {
+      canonicalKey: registry.repositoryKeyFromRemote(remoteUrl),
+      locator: { source: "git-remote" as const, remoteName: "origin", remoteUrl },
+      displayName: "noetic.work/cozysky",
+    };
+    expect(identity.canonicalKey).toBe("knot.example.test/noetic.work/cozysky");
+    expect(definition.isChangeRequestInRepository(identity, link)).toBe(false);
+    const placed = { ...identity, webUrl: "https://tangled.org/noetic.work/cozysky" };
+    expect(definition.isChangeRequestInRepository(placed, link)).toBe(true);
+    expect(definition.canReadChangeRequestOnHost(placed, link)).toBe(true);
+    expect(
+      definition.isChangeRequestInRepository(placed, {
+        ...link,
+        repository: "noetic.work/other",
+      }),
+    ).toBe(false);
+    expect(registry.changeRequestHost(placed, "tangled")).toBe("tangled.org");
+  });
 });

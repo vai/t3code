@@ -11,7 +11,6 @@ import {
   isChangeRequestOnProjectHost,
   parseChangeRequestPath,
   parseCommitPath,
-  projectChangeRequestHost,
   repositoryUrlFromPagePath,
 } from "@t3tools/source-control-core/shared/definition";
 import * as Effect from "effect/Effect";
@@ -31,7 +30,7 @@ const isTangledWebHost = (hostname: string) => hostname.toLowerCase() === TANGLE
 
 /**
  * Tangled's own knots live under `tangled.sh` (`knot1.tangled.sh`). A self-hosted knot on another
- * name is not recognised yet: nothing in its remote says it serves Tangled.
+ * name says nothing in its remote; discovery asks the host itself (`refineUnknownRemote`).
  */
 const isTangledRemoteHost = (hostname: string) => {
   const host = hostname.toLowerCase();
@@ -59,6 +58,20 @@ function sameRepository(left: string, right: string): boolean {
     return canonicalRepositoryKey(path) ?? path;
   };
   return key(left) === key(right);
+}
+
+/**
+ * The project's repository as tangled.org names it. A remote on a knot of its own is keyed by the
+ * knot's host; once placed on Tangled its identity carries the tangled.org address instead.
+ */
+function projectRepositoryKey(identity: {
+  readonly canonicalKey: string;
+  readonly webUrl?: string | undefined;
+}) {
+  const web = identity.webUrl === undefined ? null : URL.parse(identity.webUrl);
+  return web !== null && isTangledWebHost(web.hostname)
+    ? `${TANGLED_HOST}${web.pathname.replace(/\/+$/u, "")}`
+    : identity.canonicalKey;
 }
 
 function parseChangeRequestUrl(url: URL) {
@@ -175,10 +188,12 @@ export const definition = defineSourceControl({
     isTangledRemoteHost(hostname)
       ? { kind: KIND, name: "Tangled", baseUrl: `https://${TANGLED_HOST}` }
       : null,
+  // Pull requests live on tangled.org, whichever knot holds the git.
+  changeRequestHost: () => TANGLED_HOST,
   isChangeRequestInRepository: (identity, link) =>
-    isChangeRequestOnProjectHost(projectChangeRequestHost(identity, KIND), identity, link) &&
-    sameRepository(identity.canonicalKey, `${link.host}/${link.repository}`),
+    isChangeRequestOnProjectHost(TANGLED_HOST, identity, link) &&
+    sameRepository(projectRepositoryKey(identity), `${link.host}/${link.repository}`),
   canReadChangeRequestOnHost: (identity, link) =>
-    isChangeRequestOnProjectHost(projectChangeRequestHost(identity, KIND), identity, link),
+    isChangeRequestOnProjectHost(TANGLED_HOST, identity, link),
   settings,
 });
