@@ -9791,7 +9791,7 @@
   "6a1b4100eb1d93cb": "Erreicht jedes Repository, auf das dein Atlassian-Konto zugreifen kann.",
   "f747f15315fb3022": "API-Token erstellen",
   "d6f6e8c7b1e9e691": "Your atproto handle, e.g. alice.tngl.sh.",
-  "4731a8604a9476df": "An app password from your account's server. Used to open, comment on and close pull requests.",
+  "7619988375e2b331": "An app password from your account's server. Used to open, comment on, merge and close pull requests.",
   "733db4a56e82c7a4": "Ein git.cafe-Token, das vor CAFE_TOKEN und dem cafe-Login verwendet wird, damit GitCafe ohne angemeldete CLI funktioniert.",
   "cac6fd72a138de86": "z. B. --chrome",
   "517b443f80c8d58e": "z. B. 300000",

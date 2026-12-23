@@ -9610,7 +9610,7 @@
   "6a1b4100eb1d93cb": "Accède à tous les dépôts accessibles à votre compte Atlassian.",
   "f747f15315fb3022": "Créer un jeton d’API",
   "d6f6e8c7b1e9e691": "Your atproto handle, e.g. alice.tngl.sh.",
-  "4731a8604a9476df": "An app password from your account's server. Used to open, comment on and close pull requests.",
+  "7619988375e2b331": "An app password from your account's server. Used to open, comment on, merge and close pull requests.",
   "733db4a56e82c7a4": "Un jeton git.cafe, utilisé avant CAFE_TOKEN et la connexion cafe, pour que GitCafe fonctionne sans connexion à la CLI.",
   "cac6fd72a138de86": "p. ex. --chrome",
   "517b443f80c8d58e": "p. ex. 300000",

@@ -114,7 +114,7 @@ export const settings = makeProviderSettingsSchema(
     appPassword: secret({
       title: "App password",
       description:
-        "An app password from your account's server. Used to open, comment on and close pull requests.",
+        "An app password from your account's server. Used to open, comment on, merge and close pull requests.",
     }),
   },
   { order: ["handle", "appPassword"] },
@@ -161,8 +161,7 @@ export const definition = defineSourceControl({
     return repositoryUrlFromPagePath(page, REPOSITORY_PAGE_PATH);
   },
   changeRequestUrlFromReferenceAutolink: () => null,
-  // Tangled's merge call is not documented, so pull requests are closed and reopened, not merged.
-  changeRequestActions: new Set(["close", "reopen"] as const),
+  changeRequestActions: new Set(["merge", "close", "reopen"] as const),
   checkoutCommand: () => null,
   authorProfileUrl: ({ login }) =>
     login.trim() === "" ? null : `https://${TANGLED_HOST}/${encodeURIComponent(login)}`,

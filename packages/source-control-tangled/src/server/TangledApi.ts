@@ -107,6 +107,12 @@ const KnotRecord = Schema.Struct({
 const RecordVersions = Schema.Struct({
   versions: Schema.Array(Schema.Struct({ cid: Schema.String, changeId: Schema.String })),
 });
+const Ref = Schema.Struct({ oid: Schema.String });
+const MergeCheck = Schema.Struct({
+  isConflicted: Schema.Boolean,
+  conflicts: Schema.Array(Schema.Struct({ filename: Schema.String, reason: Schema.String })),
+  message: Schema.optional(Schema.String),
+});
 /** A knot's answer to a write; `x-tngl-change` names the change the attestation claims. */
 const Written = Schema.Struct({
   uri: Schema.String,
@@ -235,6 +241,25 @@ export class TangledApi extends Context.Service<
       readonly nsid: string;
       readonly body: unknown;
     }) => Effect.Effect<{ readonly uri: string; readonly cid: string }, TangledApiError>;
+    /** The commit a branch points at, from Tangled's index. */
+    readonly branchTip: (repoDid: string, branch: string) => Effect.Effect<string, TangledApiError>;
+    /** A three-way merge check of `source` onto `target`; `repos` holds both commits. */
+    readonly mergeCheck: (input: {
+      readonly repos: ReadonlyArray<string>;
+      readonly target: string;
+      readonly source: string;
+    }) => Effect.Effect<typeof MergeCheck.Type, TangledApiError>;
+    /**
+     * Merges on the repository's knot, through Tangled's index: the index takes the call, with a
+     * token for the knot's own DID that grants a push.
+     */
+    readonly mergeCommit: (input: {
+      readonly credential: TangledCredential;
+      readonly repository: TangledRepository;
+      readonly body: unknown;
+    }) => Effect.Effect<void, TangledApiError>;
+    /** Drops a kept newest round, once the pull request's state is changed from here. */
+    readonly forgetLatestPatch: (repoDid: string, number: number) => Effect.Effect<void>;
     readonly ticket: (
       repoDid: string,
       number: number,
@@ -307,6 +332,15 @@ const decodeDiffStats = Schema.decodeEffect(Schema.fromJsonString(DiffStats));
 const decodeKnotRecord = Schema.decodeEffect(Schema.fromJsonString(KnotRecord));
 const decodeRecordVersions = Schema.decodeEffect(Schema.fromJsonString(RecordVersions));
 const decodeWritten = Schema.decodeEffect(Schema.fromJsonString(Written));
+const decodeRef = Schema.decodeEffect(Schema.fromJsonString(Ref));
+const decodeMergeCheck = Schema.decodeEffect(Schema.fromJsonString(MergeCheck));
+
+/** A knot's `did:web`, its port written `%3A` (Tangled's Rust SDK, `did_web::from_host`). */
+const knotDid = (knot: string) =>
+  `did:web:${knot
+    .replace(/^https?:\/\//u, "")
+    .replace(/\/+$/u, "")
+    .replace(":", "%3A")}`;
 
 /** @public */
 export const make = Effect.gen(function* () {
@@ -583,21 +617,35 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const write = Effect.fn("TangledApi.write")(function* (input: {
+  /** A call as the account, by a token for `audience` that grants `lxm`. */
+  const authorized = Effect.fn("TangledApi.authorized")(function* (input: {
+    readonly operation: string;
+    readonly credential: TangledCredential;
+    readonly audience: string;
+    readonly lxm: string;
+    readonly url: string;
+    readonly body: unknown;
+  }) {
+    const token = yield* serviceToken(input.credential, input.audience, input.lxm);
+    return yield* send({ operation: input.operation, url: input.url, body: input.body, token });
+  });
+
+  /** A repository's writes go to its knot, by a token for the repository's DID. */
+  const write = (input: {
     readonly operation: string;
     readonly credential: TangledCredential;
     readonly repository: TangledRepository;
     readonly nsid: string;
     readonly body: unknown;
-  }) {
-    const token = yield* serviceToken(input.credential, input.repository.repoDid, input.nsid);
-    return yield* send({
+  }) =>
+    authorized({
       operation: input.operation,
+      credential: input.credential,
+      audience: input.repository.repoDid,
+      lxm: input.nsid,
       url: xrpc(knotOrigin(input.repository), input.nsid, {}),
       body: input.body,
-      token,
     });
-  });
 
   const unclaimed = (cause: TangledApiError) =>
     new TangledApiError({
@@ -696,6 +744,41 @@ export const make = Effect.gen(function* () {
       });
     }),
     writeRecord,
+    branchTip: Effect.fn("TangledApi.branchTip")(function* (repoDid, branch) {
+      const ref = yield* call(decodeRef, {
+        operation: "getRef",
+        url: xrpc(INDEX_ORIGIN, "org.tangled.temp.git.getRef", {
+          repo: repoDid,
+          ref: `refs/heads/${branch}`,
+        }),
+      });
+      return ref.oid;
+    }),
+    mergeCheck: Effect.fn("TangledApi.mergeCheck")(function* (input) {
+      // `repos` is an array parameter: each DID is its own `repos=`.
+      const query = new URLSearchParams();
+      for (const repo of new Set(input.repos)) query.append("repos", repo);
+      query.set("target", input.target);
+      query.set("source", input.source);
+      return yield* call(decodeMergeCheck, {
+        operation: "mergeCheck",
+        url: `${INDEX_ORIGIN}/xrpc/org.tangled.temp.git.mergeCheck?${query}`,
+      });
+    }),
+    mergeCommit: Effect.fn("TangledApi.mergeCommit")(function* (input) {
+      // As Tangled's Rust SDK merges (`write::merge_commit`): to the index, as a push to the knot.
+      yield* authorized({
+        operation: "mergeCommit",
+        credential: input.credential,
+        audience: knotDid(input.repository.knot),
+        lxm: "org.tangled.git.receivePack",
+        url: xrpc(INDEX_ORIGIN, "org.tangled.temp.git.mergeCommit", {}),
+        body: input.body,
+      });
+    }),
+    forgetLatestPatch: Effect.fn("TangledApi.forgetLatestPatch")(function* (repoDid, number) {
+      yield* Cache.invalidate(settledPatches, `${repoDid}\n${number}`);
+    }),
     ticket: Effect.fn("TangledApi.ticket")(function* (repoDid, number) {
       return yield* call(decodeTicketView, {
         operation: "getTicketView",

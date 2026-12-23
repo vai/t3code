@@ -8584,7 +8584,7 @@
   "6a1b4100eb1d93cb": "可访问你的 Atlassian 账户能访问的所有仓库。",
   "f747f15315fb3022": "创建 API 令牌",
   "d6f6e8c7b1e9e691": "Your atproto handle, e.g. alice.tngl.sh.",
-  "4731a8604a9476df": "An app password from your account's server. Used to open, comment on and close pull requests.",
+  "7619988375e2b331": "An app password from your account's server. Used to open, comment on, merge and close pull requests.",
   "733db4a56e82c7a4": "git.cafe token，优先于 CAFE_TOKEN 和 cafe 登录使用，因此无需登录 CLI 即可使用 GitCafe。",
   "cac6fd72a138de86": "例如：--chrome",
   "517b443f80c8d58e": "例如：300000",
