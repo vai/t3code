@@ -106,21 +106,17 @@ export const makeDiscovery = Effect.gen(function* () {
     const session = yield* Effect.result(api.session(saved.success));
     if (Result.isSuccess(session))
       return providerAuth({ status: "authenticated", host: HOST, account: session.success.handle });
-    const reason = session.failure.reason;
-    return reason === "unauthenticated" || reason === "invalid" || reason === "not-found"
-      ? providerAuth({
-          status: "unauthenticated",
-          host: HOST,
-          detail:
-            reason === "unauthenticated"
-              ? "Tangled refused the saved handle and app password."
-              : "Tangled could not find the saved handle.",
-        })
-      : providerAuth({
-          status: "unknown",
-          host: HOST,
-          detail: "Could not reach Tangled to check the saved app password.",
-        });
+    // The remembered sign-in: a refused or limited one is not asked of the server again here.
+    const failed = session.failure;
+    return failed.reason === "unauthenticated"
+      ? providerAuth({ status: "unauthenticated", host: HOST, detail: failed.detail })
+      : failed.reason === "invalid" || failed.reason === "not-found"
+        ? providerAuth({
+            status: "unauthenticated",
+            host: HOST,
+            detail: "Tangled could not find the saved handle.",
+          })
+        : providerAuth({ status: "unknown", host: HOST, detail: failed.detail });
   }).pipe(
     Effect.catchCause(() =>
       Effect.succeed(
@@ -501,8 +497,8 @@ export const make = Effect.gen(function* () {
           .pipe(
             Effect.mapError(
               fromApi(operation, input.cwd, (cause) =>
-                cause.reason === "unauthenticated"
-                  ? `Tangled refused the saved handle and app password. Check them in ${SETTINGS_PATH}.`
+                cause.operation === "createSession"
+                  ? cause.detail
                   : `Tangled did not open the pull request: ${cause.detail}`,
               ),
             ),

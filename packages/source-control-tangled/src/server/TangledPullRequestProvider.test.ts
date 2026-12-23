@@ -9,8 +9,11 @@ import * as SourceControlHost from "@t3tools/source-control-core/server/SourceCo
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
+import * as TangledSourceControlProvider from "./TangledSourceControlProvider.ts";
 import * as TangledApi from "./TangledApi.ts";
 import * as TangledPullRequestProvider from "./TangledPullRequestProvider.ts";
 
@@ -86,19 +89,26 @@ function setup(options: {
   readonly conflicted?: boolean;
   readonly mergeCommit?: () => Response;
   readonly markTicket?: () => Response;
+  /** The account's server, as its identity names it. */
+  readonly pds?: string;
+  readonly createSession?: (body: { readonly password?: string }) => Response;
+  /** The first access token is said to have expired, once. */
+  readonly expireOnce?: boolean;
 }) {
+  const pds = options.pds ?? PDS;
+  let expired = false;
   const sent: Array<Sent> = [];
   const json = (body: unknown, status = 200) => Response.json(body, { status });
   const oids = options.oids ?? { base: BASE, head: HEAD };
-  const respond = (url: URL): Response => {
+  const respond = (url: URL, authorization: string | undefined, body: unknown): Response => {
     const at = `${url.origin}${url.pathname}`;
     const param = (name: string) => url.searchParams.get(name);
     switch (at) {
       case "https://api.tangled.org/xrpc/blue.microcosm.identity.resolveMiniDoc": {
         const known: Record<string, unknown> = {
           "noetic.work": { did: OWNER_DID, handle: "noetic.work", pds: "https://org.tngl.sh/" },
-          [USER_DID]: { did: USER_DID, handle: "vai.noetic.work", pds: `${PDS}/` },
-          "vai.noetic.work": { did: USER_DID, handle: "vai.noetic.work", pds: `${PDS}/` },
+          [USER_DID]: { did: USER_DID, handle: "vai.noetic.work", pds: `${pds}/` },
+          "vai.noetic.work": { did: USER_DID, handle: "vai.noetic.work", pds: `${pds}/` },
           [OTHER_DID]: { did: OTHER_DID, handle: "oppi.li", pds: "https://pds.oppi.li/" },
         };
         const found = known[param("identifier") ?? ""];
@@ -209,11 +219,32 @@ function setup(options: {
           cid: "bafyreinew",
           "x-tngl-change": CHANGE,
         });
-      case `${PDS}/xrpc/com.atproto.server.createSession`:
-        return json({ accessJwt: "access-jwt", did: USER_DID, handle: "vai.noetic.work" });
-      case `${PDS}/xrpc/com.atproto.server.getServiceAuth`:
+      case `${pds}/xrpc/com.atproto.server.createSession`:
+        return (
+          options.createSession?.(body as { readonly password?: string }) ??
+          json({
+            accessJwt: "access-jwt",
+            refreshJwt: "refresh-jwt",
+            did: USER_DID,
+            handle: "vai.noetic.work",
+          })
+        );
+      case `${pds}/xrpc/com.atproto.server.refreshSession`:
+        return authorization === "Bearer refresh-jwt"
+          ? json({
+              accessJwt: "access-jwt-2",
+              refreshJwt: "refresh-jwt-2",
+              did: USER_DID,
+              handle: "vai.noetic.work",
+            })
+          : json({ error: "ExpiredToken", message: "Token has expired" }, 400);
+      case `${pds}/xrpc/com.atproto.server.getServiceAuth`:
+        if (options.expireOnce && !expired && authorization === "Bearer access-jwt") {
+          expired = true;
+          return json({ error: "ExpiredToken", message: "Token has expired" }, 400);
+        }
         return json({ token: `service-${param("lxm")}` });
-      case `${PDS}/xrpc/com.atproto.repo.putRecord`:
+      case `${pds}/xrpc/com.atproto.repo.putRecord`:
         return json({ uri: `at://${USER_DID}/org.tangled.graph.attestation/x`, cid: "bafyrei" });
     }
     return json({ error: "MethodNotImplemented", message: at }, 501);
@@ -228,7 +259,10 @@ function setup(options: {
         authorization: request.headers.authorization,
         body: text === "" ? undefined : JSON.parse(text),
       });
-      return HttpClientResponse.fromWeb(request, respond(url));
+      return HttpClientResponse.fromWeb(
+        request,
+        respond(url, request.headers.authorization, text === "" ? undefined : JSON.parse(text)),
+      );
     }),
   );
   const settings = {
@@ -663,6 +697,149 @@ describe("TangledPullRequestProvider", () => {
       const viewer = yield* Effect.flip(tangled.getViewer({ cwd: ref.cwd }));
       assert.strictEqual(viewer.reason, "unauthenticated");
       assert.deepStrictEqual(writes(), []);
+    }).pipe(Effect.provide(layer));
+  });
+});
+
+describe("signing in to the account's server", () => {
+  const BSKY = "https://lionsmane.us-east.host.bsky.network";
+  const refused = () =>
+    Response.json(
+      { error: "AuthenticationRequired", message: "Invalid identifier or password" },
+      { status: 401 },
+    );
+  const signIns = (sent: ReadonlyArray<Sent>) =>
+    sent.filter((request) => request.url.pathname.endsWith(".createSession"));
+
+  it.effect("asks once about a refused password, and again only once it changes", () => {
+    const { sent, writes, layer } = setup({
+      saved: true,
+      pds: BSKY,
+      createSession: (body) =>
+        body.password === "app-pass-word"
+          ? refused()
+          : Response.json({
+              accessJwt: "access-jwt",
+              refreshJwt: "refresh-jwt",
+              did: USER_DID,
+              handle: "vai.noetic.work",
+            }),
+    });
+    return Effect.gen(function* () {
+      const tangled = yield* provider;
+      const discovery = yield* TangledSourceControlProvider.makeDiscovery;
+      const viewer = yield* Effect.flip(tangled.getViewer({ cwd: ref.cwd }));
+      assert.strictEqual(viewer.reason, "unauthenticated");
+      assert.strictEqual(
+        viewer.detail,
+        "lionsmane.us-east.host.bsky.network did not accept the app password for vai.noetic.work. For a Bluesky account, make an app password in Bluesky's settings (Tangled itself signs in without one). Check Settings → Source control & issues → Tangled.",
+      );
+      for (let poll = 0; poll < 5; poll++) {
+        yield* Effect.flip(tangled.getViewer({ cwd: ref.cwd }));
+        // Writes are not offered, and the reads still work.
+        const permissions = yield* tangled.getViewerPermissions({ ...ref, number: 26 });
+        assert.deepStrictEqual([permissions.actions, permissions.comment], [[], false]);
+      }
+      const merge = yield* Effect.flip(
+        tangled.runAction({ ...ref, number: 26, action: "merge", mergeMethod: "merge" }),
+      );
+      assert.strictEqual(merge.detail, viewer.detail);
+      const probe = yield* discovery.probeAuth;
+      assert.strictEqual(Option.getOrUndefined(probe.detail), viewer.detail);
+      assert.strictEqual(signIns(sent).length, 1);
+      assert.isFalse(writes().some((request) => request.url.origin === KNOT));
+
+      // A changed password is a new sign-in at once.
+      const settings = yield* TestSourceControlHost.TestSourceControlHostSettings;
+      yield* settings.update({
+        sourceControlHosts: { tangled: { handle: "vai.noetic.work", appPassword: "fixed-one" } },
+      });
+      assert.strictEqual(yield* tangled.getViewer({ cwd: ref.cwd }), "vai.noetic.work");
+      assert.strictEqual(signIns(sent).length, 2);
+
+      // The refused one is asked about again only once its hold is over.
+      yield* settings.update({
+        sourceControlHosts: {
+          tangled: { handle: "vai.noetic.work", appPassword: "app-pass-word" },
+        },
+      });
+      yield* Effect.flip(tangled.getViewer({ cwd: ref.cwd }));
+      assert.strictEqual(signIns(sent).length, 2);
+      yield* TestClock.adjust("16 minutes");
+      yield* Effect.flip(tangled.getViewer({ cwd: ref.cwd }));
+      assert.strictEqual(signIns(sent).length, 3);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("names the server without Bluesky's advice when it is not Bluesky's", () => {
+    const { layer } = setup({ saved: true, createSession: refused });
+    return Effect.gen(function* () {
+      const viewer = yield* Effect.flip((yield* provider).getViewer({ cwd: ref.cwd }));
+      assert.strictEqual(
+        viewer.detail,
+        "pds.example.test did not accept the app password for vai.noetic.work. Check Settings → Source control & issues → Tangled.",
+      );
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("keeps a good session, and refreshes it when the server says it expired", () => {
+    const { sent, layer } = setup({ saved: true, expireOnce: true });
+    return Effect.gen(function* () {
+      const tangled = yield* provider;
+      for (let poll = 0; poll < 3; poll++) yield* tangled.getViewer({ cwd: ref.cwd });
+      yield* TestClock.adjust("1 day");
+      yield* tangled.comment({ ...ref, number: 26, body: "Looks right." });
+      yield* tangled.runAction({ ...ref, number: 26, action: "close" });
+      assert.strictEqual(signIns(sent).length, 1);
+      const refreshes = sent.filter((request) => request.url.pathname.endsWith(".refreshSession"));
+      assert.deepStrictEqual(
+        refreshes.map((request) => [request.method, request.authorization]),
+        [["POST", "Bearer refresh-jwt"]],
+      );
+      const tokens = sent
+        .filter((request) => request.url.pathname.endsWith(".getServiceAuth"))
+        .map((request) => request.authorization);
+      assert.deepStrictEqual(tokens, [
+        "Bearer access-jwt",
+        "Bearer access-jwt-2",
+        "Bearer access-jwt-2",
+      ]);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("waits out a limited sign-in, and says until when", () => {
+    const reset = 20 * 60; // epoch seconds; the test clock starts at 0
+    const { sent, layer } = setup({
+      saved: true,
+      pds: BSKY,
+      createSession: () =>
+        Response.json(
+          { error: "RateLimitExceeded", message: "Rate Limit Exceeded" },
+          { status: 429, headers: { "ratelimit-reset": String(reset) } },
+        ),
+    });
+    return Effect.gen(function* () {
+      const tangled = yield* provider;
+      const viewer = yield* Effect.flip(tangled.getViewer({ cwd: ref.cwd }));
+      assert.deepStrictEqual(
+        [viewer.reason, viewer.retryAt, viewer.rateLimitResource, viewer.detail],
+        [
+          "rate-limited",
+          reset * 1_000,
+          "sign-in at lionsmane.us-east.host.bsky.network",
+          "lionsmane.us-east.host.bsky.network is limiting sign-ins for vai.noetic.work until 1970-01-01T00:20:00.000Z.",
+        ],
+      );
+      yield* TestClock.adjust("19 minutes");
+      yield* Effect.flip(tangled.getViewer({ cwd: ref.cwd }));
+      const merge = yield* Effect.flip(
+        tangled.runAction({ ...ref, number: 26, action: "merge", mergeMethod: "merge" }),
+      );
+      assert.strictEqual(merge.reason, "rate-limited");
+      assert.strictEqual(signIns(sent).length, 1);
+      yield* TestClock.adjust("2 minutes");
+      yield* Effect.flip(tangled.getViewer({ cwd: ref.cwd }));
+      assert.strictEqual(signIns(sent).length, 2);
     }).pipe(Effect.provide(layer));
   });
 });
