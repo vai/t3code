@@ -4534,6 +4534,7 @@
     "."
   ],
   "9596ea2497ab3328": "Add a Bitbucket token in Settings → Source control & issues.",
+  "d0b12a54a5dd447d": "Add a Tangled handle and app password in Settings → Source control & issues to open pull requests.",
   "6af062189346cfa1": ["Install the Origin CLI with ", ["install"], ", then run ", ["login"], "."],
   "795d518c8f085157": [
     "Install ",

@@ -4333,6 +4333,7 @@
     " 启用 Azure DevOps 支持。"
   ],
   "9596ea2497ab3328": "请在“设置 → 版本控制与 issue”中添加 Bitbucket token。",
+  "d0b12a54a5dd447d": "Add a Tangled handle and app password in Settings → Source control & issues to open pull requests.",
   "6af062189346cfa1": ["请使用 ", ["install"], " 安装 Origin CLI，然后运行 ", ["login"], "。"],
   "795d518c8f085157": [
     "请从 ",

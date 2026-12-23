@@ -4473,6 +4473,7 @@
     " で Azure DevOps のサポートを有効にしてください。"
   ],
   "9596ea2497ab3328": "設定 → ソース管理と Issue で Bitbucket のトークンを追加してください。",
+  "d0b12a54a5dd447d": "Add a Tangled handle and app password in Settings → Source control & issues to open pull requests.",
   "6af062189346cfa1": [
     ["install"],
     " で Origin CLI をインストールしてから、",

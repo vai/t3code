@@ -37,6 +37,14 @@ describe("sourceControlClients.parseChangeRequestUrl", () => {
     });
   });
 
+  it("reads a Tangled pull request as Tangled's, not as Forgejo's or GitHub's /pulls/", () => {
+    expect(kindOf("https://tangled.org/@noetic.work/cozysky/pulls/26/latest")).toBe("tangled");
+    expect(sourceControlClients.recognizeRemote("git@tangled.org:noetic.work/cozysky")?.kind).toBe(
+      "tangled",
+    );
+    expect(kindOf("https://codeberg.org/noetic/cozysky/pulls/26")).not.toBe("tangled");
+  });
+
   it("reads a Cursor Origin pull request under Origin's git host, not as GitHub's /pull/", () => {
     for (const url of [
       "https://cursor.com/codebase/Acme.Team/Web-App/pull/42",

@@ -51,6 +51,7 @@ const DRIVERS: Readonly<Record<string, DriverImport>> = {
   gitlab: () => import("@t3tools/source-control-gitlab/server/driver"),
   gitcafe: () => import("@t3tools/source-control-gitcafe/server/driver"),
   "tanstack-source": () => import("@t3tools/source-control-tanstack-source/server/driver"),
+  tangled: () => import("@t3tools/source-control-tangled/server/driver"),
   forgejo: () => import("@t3tools/source-control-forgejo/server/driver"),
   bitbucket: () => import("@t3tools/source-control-bitbucket/server/driver"),
   "azure-devops": () => import("@t3tools/source-control-azure-devops/server/driver"),

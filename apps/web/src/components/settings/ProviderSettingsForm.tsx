@@ -124,6 +124,8 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["Access token", msg("Access token")],
   ["Atlassian account email", msg("Atlassian account email")],
   ["API token", msg("API token")],
+  ["Handle", msg({ context: "settings field, an atproto account name" })`Handle`],
+  ["App password", msg("App password")],
   ["Token", msg({ context: "settings field, an access token" })`Token`],
   [
     "Path to the Codex binary used by this instance.",
@@ -235,6 +237,11 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
     msg("Reaches every repository your Atlassian account can."),
   ],
   ["Create an API token", msg("Create an API token")],
+  ["Your atproto handle, e.g. alice.tngl.sh.", msg("Your atproto handle, e.g. alice.tngl.sh.")],
+  [
+    "An app password from your account's server. Used only to open pull requests.",
+    msg("An app password from your account's server. Used only to open pull requests."),
+  ],
   [
     "A git.cafe token, used before CAFE_TOKEN and the cafe login, so GitCafe works without the CLI signed in.",
     msg(

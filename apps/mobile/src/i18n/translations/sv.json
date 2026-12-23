@@ -4571,6 +4571,7 @@
     "."
   ],
   "9596ea2497ab3328": "Lägg till en Bitbucket-token i Inställningar → Versionshantering och ärenden.",
+  "d0b12a54a5dd447d": "Add a Tangled handle and app password in Settings → Source control & issues to open pull requests.",
   "6af062189346cfa1": [
     "Installera Origin CLI med ",
     ["install"],
