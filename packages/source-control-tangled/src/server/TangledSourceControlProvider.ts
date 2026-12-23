@@ -27,7 +27,7 @@ import * as TangledApi from "./TangledApi.ts";
 const KIND = Tangled.definition.kind;
 const HOST = Tangled.TANGLED_HOST;
 const LIST_PAGE = 50;
-const SETTINGS_PATH = "Settings → Source control & issues → Tangled";
+export const SETTINGS_PATH = "Settings → Source control & issues → Tangled";
 const FULL_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
 const INSTALL_HINT =
@@ -48,7 +48,7 @@ const STATUS_FOR: Readonly<Record<ChangeRequestState, "open" | "closed" | "compl
  * `owner/name` from a Tangled remote or page, case kept. The owner is a handle or a DID and may be
  * written `@owner`; the scp form's user may be a dotted handle (`alice.tngl.sh@tangled.org:...`).
  */
-function repositoryFromRemoteUrl(url: string): string | null {
+export function repositoryFromRemoteUrl(url: string): string | null {
   const web = URL.parse(url.trim());
   if (web !== null && (web.protocol === "https:" || web.protocol === "http:")) {
     const link = Tangled.parsePullRequestUrl(url);
@@ -63,7 +63,7 @@ function repositoryFromRemoteUrl(url: string): string | null {
 }
 
 /** The saved handle and app password, or null when either is missing. */
-const savedCredential = (host: SourceControlHost.SourceControlHost["Service"]) =>
+export const savedCredential = (host: SourceControlHost.SourceControlHost["Service"]) =>
   host.settings.getWithSecrets(KIND).pipe(
     Effect.flatMap((current) => {
       const saved = readSourceControlHostSettings(
@@ -364,12 +364,11 @@ export const make = Effect.gen(function* () {
             source.owner.toLowerCase() !== repository.owner.toLowerCase())
         )
           return [];
-        const items = yield* api
-          .listPulls(
-            repository.repoDid,
-            input.state === "all" ? undefined : STATUS_FOR[input.state],
-            LIST_PAGE,
-          )
+        const { items } = yield* api
+          .listPulls(repository.repoDid, {
+            status: input.state === "all" ? undefined : STATUS_FOR[input.state],
+            limit: LIST_PAGE,
+          })
           .pipe(Effect.mapError(fromApi(operation, input.cwd)));
         // A list row does not name its branch; that is in the pull's newest round.
         const pulls = yield* Effect.forEach(
@@ -509,7 +508,7 @@ export const make = Effect.gen(function* () {
             ),
           );
         yield* api
-          .write({
+          .writeRecord({
             operation: "submitPatch",
             credential,
             repository,
@@ -526,6 +525,15 @@ export const make = Effect.gen(function* () {
             },
           })
           .pipe(
+            // As Tangled's SDK does, a round the knot took stands even when its claim was not
+            // recorded: the pull request is open either way.
+            Effect.catchIf(
+              (cause) => cause.operation === "attest",
+              (cause) =>
+                Effect.logWarning("Tangled pull request round not attested", {
+                  detail: cause.detail,
+                }),
+            ),
             // A pull request without its patch would be an empty one; take it back.
             Effect.tapError(() =>
               api

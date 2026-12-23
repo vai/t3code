@@ -7,13 +7,13 @@ import * as Effect from "effect/Effect";
 import { definition } from "../shared/definition.ts";
 
 import * as TangledApi from "./TangledApi.ts";
+import * as TangledPullRequestProvider from "./TangledPullRequestProvider.ts";
 import * as TangledSourceControlProvider from "./TangledSourceControlProvider.ts";
 
-// Reviewing pull requests in T3 Code comes later; until then they are linked, listed and opened.
 const makeInstance = Effect.all({
   sourceControl: TangledSourceControlProvider.make,
   discovery: TangledSourceControlProvider.makeDiscovery,
-  pullRequests: Effect.succeed(null),
+  pullRequests: TangledPullRequestProvider.make,
 });
 
 export const driver = defineSourceControlDriver({

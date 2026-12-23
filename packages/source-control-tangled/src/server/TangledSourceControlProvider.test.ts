@@ -17,6 +17,7 @@ const KNOT = "https://knot1.tangled.sh";
 const PDS = "https://pds.example.test";
 const HEAD = "8a3db37e7706e97502e0417808bbfa922d0a70be";
 const BASE = "a45ac59ad87500a1cb1106e10692dfe99d93296e";
+const CHANGE = "d10f2625151f36f3999cd693ad4d530d6c4af323";
 const ticket = (number: number | string) => `at://${REPO_DID}/org.tangled.track.ticket/${number}`;
 
 /** Shapes as Tangled answered them on 2026-12-23, trimmed. */
@@ -59,7 +60,11 @@ interface Sent {
   readonly body: unknown;
 }
 
-function setup(options: { readonly saved?: boolean; readonly submitPatch?: () => Response }) {
+function setup(options: {
+  readonly saved?: boolean;
+  readonly submitPatch?: () => Response;
+  readonly attest?: () => Response;
+}) {
   const sent: Array<Sent> = [];
   const json = (body: unknown, status = 200) => Response.json(body, { status });
   const respond = (method: string, url: URL): Response => {
@@ -100,6 +105,7 @@ function setup(options: { readonly saved?: boolean; readonly submitPatch?: () =>
               targetBranch: "main",
               createdAt: "2026-12-23T10:52:30Z",
               uri: ticket(26),
+              cid: "bafyreiticket",
             })
           : json({ error: "RecordNotFound", message: "record not found" }, 404);
       case `${KNOT}/xrpc/org.tangled.git.getBranch`:
@@ -111,9 +117,21 @@ function setup(options: { readonly saved?: boolean; readonly submitPatch?: () =>
       case `${PDS}/xrpc/com.atproto.server.getServiceAuth`:
         return json({ token: `service-${param("lxm")}` });
       case `${KNOT}/xrpc/com.atproto.repo.createRecord`:
-        return json({ uri: ticket(27), cid: "bafyrei" });
+        return json({ uri: ticket(27), cid: "bafyreiticket", "x-tngl-change": CHANGE });
       case `${KNOT}/xrpc/org.tangled.review.submitPatch`:
-        return options.submitPatch?.() ?? json({});
+        return (
+          options.submitPatch?.() ??
+          json({
+            uri: `at://${REPO_DID}/org.tangled.review.patch/bafyreipatch`,
+            cid: "bafyreipatch",
+            "x-tngl-change": CHANGE,
+          })
+        );
+      case `${PDS}/xrpc/com.atproto.repo.putRecord`:
+        return (
+          options.attest?.() ??
+          json({ uri: `at://${USER_DID}/org.tangled.graph.attestation/x`, cid: "bafyrei" })
+        );
       case `${KNOT}/xrpc/com.atproto.repo.deleteRecord`:
         return json({});
     }
@@ -217,64 +235,89 @@ describe("TangledSourceControlProvider", () => {
     }).pipe(Effect.provide(layer));
   });
 
-  it.effect("opens a pull request: a session, a service token, the ticket, then its patch", () => {
-    const { writes, layer, provider } = setup({ saved: true });
-    return Effect.gen(function* () {
-      yield* (yield* provider).createChangeRequest(createInput);
-      assert.deepStrictEqual(
-        writes().map((request) => [
-          request.method,
-          `${request.url.origin}${request.url.pathname}`,
-          request.authorization,
-        ]),
-        [
-          ["POST", `${PDS}/xrpc/com.atproto.server.createSession`, undefined],
-          ["GET", `${PDS}/xrpc/com.atproto.server.getServiceAuth`, "Bearer access-jwt"],
+  it.effect(
+    "opens a pull request: the ticket, then its patch, each claimed on the account's server",
+    () => {
+      const { writes, layer, provider } = setup({ saved: true });
+      return Effect.gen(function* () {
+        yield* (yield* provider).createChangeRequest(createInput);
+        assert.deepStrictEqual(
+          writes().map((request) => [
+            request.method,
+            `${request.url.origin}${request.url.pathname}`,
+            request.authorization,
+          ]),
           [
-            "POST",
-            `${KNOT}/xrpc/com.atproto.repo.createRecord`,
-            "Bearer service-com.atproto.repo.createRecord",
+            ["POST", `${PDS}/xrpc/com.atproto.server.createSession`, undefined],
+            ["GET", `${PDS}/xrpc/com.atproto.server.getServiceAuth`, "Bearer access-jwt"],
+            [
+              "POST",
+              `${KNOT}/xrpc/com.atproto.repo.createRecord`,
+              "Bearer service-com.atproto.repo.createRecord",
+            ],
+            ["POST", `${PDS}/xrpc/com.atproto.repo.putRecord`, "Bearer access-jwt"],
+            ["GET", `${PDS}/xrpc/com.atproto.server.getServiceAuth`, "Bearer access-jwt"],
+            [
+              "POST",
+              `${KNOT}/xrpc/org.tangled.review.submitPatch`,
+              "Bearer service-org.tangled.review.submitPatch",
+            ],
+            ["POST", `${PDS}/xrpc/com.atproto.repo.putRecord`, "Bearer access-jwt"],
           ],
-          ["GET", `${PDS}/xrpc/com.atproto.server.getServiceAuth`, "Bearer access-jwt"],
-          [
-            "POST",
-            `${KNOT}/xrpc/org.tangled.review.submitPatch`,
-            "Bearer service-org.tangled.review.submitPatch",
-          ],
-        ],
-      );
-      const [signIn, auth, record, , submit] = writes();
-      assert.deepStrictEqual(signIn?.body, {
-        identifier: "vai.noetic.work",
-        password: "app-pass-word",
-      });
-      assert.strictEqual(auth?.url.searchParams.get("aud"), REPO_DID);
-      assert.strictEqual(auth?.url.searchParams.get("lxm"), "com.atproto.repo.createRecord");
-      assert.deepStrictEqual(record?.body, {
-        repo: REPO_DID,
-        collection: "org.tangled.track.ticket",
-        record: {
-          $type: "org.tangled.track.ticket",
-          title: { $type: "org.tangled.markup.markdown#inline", text: "Tell us" },
-          body: { $type: "org.tangled.markup.markdown", text: "What it does." },
-          state: "open",
-          targetBranch: "main",
-          // The test clock starts at the epoch.
-          createdAt: "1970-01-01T00:00:00.000Z",
-        },
-      });
-      assert.deepStrictEqual(submit?.body, {
-        repo: REPO_DID,
-        patch: {
-          ticket: "27",
-          base: { oid: BASE },
-          head: { oid: HEAD },
-          sourceRepo: REPO_DID,
-          sourceBranch: "feature",
-        },
-      });
-    }).pipe(Effect.provide(layer));
-  });
+        );
+        const [signIn, auth, record, claim, , submit, patchClaim] = writes();
+        assert.deepStrictEqual(signIn?.body, {
+          identifier: "vai.noetic.work",
+          password: "app-pass-word",
+        });
+        assert.strictEqual(auth?.url.searchParams.get("aud"), REPO_DID);
+        assert.strictEqual(auth?.url.searchParams.get("lxm"), "com.atproto.repo.createRecord");
+        assert.deepStrictEqual(record?.body, {
+          repo: REPO_DID,
+          collection: "org.tangled.track.ticket",
+          record: {
+            $type: "org.tangled.track.ticket",
+            title: { $type: "org.tangled.markup.markdown#inline", text: "Tell us" },
+            body: { $type: "org.tangled.markup.markdown", text: "What it does." },
+            state: "open",
+            targetBranch: "main",
+            // The test clock starts at the epoch.
+            createdAt: "1970-01-01T00:00:00.000Z",
+          },
+        });
+        // As Tangled's SDK claims a knot write: on the writer's own repository, keyed by a TID.
+        assert.deepStrictEqual(claim?.body, {
+          repo: USER_DID,
+          collection: "org.tangled.graph.attestation",
+          rkey: (claim?.body as { rkey: string } | undefined)?.rkey,
+          record: {
+            $type: "org.tangled.graph.attestation",
+            subject: { uri: ticket(27), cid: "bafyreiticket" },
+            change: CHANGE,
+            createdAt: "1970-01-01T00:00:00.000Z",
+          },
+        });
+        assert.match((claim?.body as { rkey: string } | undefined)?.rkey ?? "", /^[2-7a-z]{13}$/u);
+        assert.deepStrictEqual(
+          (patchClaim?.body as { record: { subject: unknown } } | undefined)?.record.subject,
+          {
+            uri: `at://${REPO_DID}/org.tangled.review.patch/bafyreipatch`,
+            cid: "bafyreipatch",
+          },
+        );
+        assert.deepStrictEqual(submit?.body, {
+          repo: REPO_DID,
+          patch: {
+            ticket: "27",
+            base: { oid: BASE },
+            head: { oid: HEAD },
+            sourceRepo: REPO_DID,
+            sourceBranch: "feature",
+          },
+        });
+      }).pipe(Effect.provide(layer));
+    },
+  );
 
   it.effect("asks for an account before writing anything", () => {
     const { writes, layer, provider } = setup({});
@@ -309,6 +352,34 @@ describe("TangledSourceControlProvider", () => {
         collection: "org.tangled.track.ticket",
         rkey: "27",
       });
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("takes the ticket back when the account's server will not claim it", () => {
+    const { writes, layer, provider } = setup({
+      saved: true,
+      attest: () => Response.json({ error: "InternalServerError" }, { status: 500 }),
+    });
+    return Effect.gen(function* () {
+      const failure = yield* (yield* provider).createChangeRequest(createInput).pipe(Effect.flip);
+      assert.include(failure.detail, "did not record that you opened it, so it was taken back");
+      assert.deepStrictEqual(
+        writes()
+          .filter((request) => request.url.origin === KNOT)
+          .map((request) => [request.url.pathname, request.body]),
+        [
+          ["/xrpc/com.atproto.repo.createRecord", writes()[2]?.body],
+          [
+            "/xrpc/com.atproto.repo.deleteRecord",
+            {
+              repo: REPO_DID,
+              collection: "org.tangled.track.ticket",
+              rkey: "27",
+              swapRecord: "bafyreiticket",
+            },
+          ],
+        ],
+      );
     }).pipe(Effect.provide(layer));
   });
 });
