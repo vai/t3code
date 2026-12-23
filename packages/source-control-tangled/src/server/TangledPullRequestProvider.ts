@@ -1,6 +1,7 @@
 import type {
   PullRequestActor,
   PullRequestCapabilities,
+  PullRequestMergeMethod,
   PullRequestState,
   PullRequestViewerPermissions,
 } from "@t3tools/contracts";
@@ -45,8 +46,8 @@ const CAPABILITIES: PullRequestCapabilities = {
   diff: true,
   comment: true,
   actions: [...Tangled.definition.changeRequestActions],
-  // Tangled's merge call is not documented, so nothing merges from here.
-  mergeMethods: [],
+  // Tangled's styles; it has no fast-forward. Marking merged without merging has no method here.
+  mergeMethods: ["merge", "squash", "rebase"],
   search: false,
   reactions: false,
   labels: false,
@@ -55,6 +56,8 @@ const CAPABILITIES: PullRequestCapabilities = {
   edit: { changeRequest: false, comment: false },
 };
 const NO_MERGE = { merge: false, squash: false, rebase: false } as const;
+const ALL_MERGES = { merge: true, squash: true, rebase: true } as const;
+const MERGE_STYLE = "org.tangled.temp.git.mergeCommit";
 
 const STATE_FROM_TANGLED: Readonly<Record<string, PullRequestState>> = {
   open: "open",
@@ -216,7 +219,13 @@ export const make = Effect.gen(function* () {
     signedIn: boolean,
   ): PullRequestViewerPermissions => ({
     // Only the author or a maintainer may; who is one is the knot's to say when asked.
-    actions: !signedIn ? [] : state === "open" ? ["close"] : state === "closed" ? ["reopen"] : [],
+    actions: !signedIn
+      ? []
+      : state === "open"
+        ? ["merge", "close"]
+        : state === "closed"
+          ? ["reopen"]
+          : [],
     comment: signedIn,
     resolve: false,
     verdicts: [],
@@ -353,6 +362,164 @@ export const make = Effect.gen(function* () {
     return { patch: series[0]!.diff, truncated: false };
   });
 
+  /** Whether the newest round merges cleanly onto the target branch's tip, as Tangled checks it. */
+  const mergeabilityOf = (
+    repository: TangledApi.TangledRepository,
+    branch: string,
+    patch: TangledApi.TangledPatch,
+  ) =>
+    api.branchTip(repository.repoDid, branch).pipe(
+      Effect.flatMap((tip) =>
+        api.mergeCheck({
+          // A fork's commits are read from the fork.
+          repos: [repository.repoDid, patch.source?.repo ?? repository.repoDid],
+          target: tip,
+          source: patch.head.oid,
+        }),
+      ),
+      Effect.map(
+        (check) =>
+          (check.isConflicted ? "conflicting" : "mergeable") as "conflicting" | "mergeable",
+      ),
+      Effect.orElseSucceed(() => "unknown" as const),
+    );
+
+  interface TicketOnKnot {
+    readonly repository: TangledApi.TangledRepository;
+    readonly number: number;
+    readonly current: TangledApi.TangledRecord;
+    readonly stored: Readonly<Record<string, unknown>>;
+  }
+
+  const putState = (
+    operation: string,
+    credential: TangledApi.TangledCredential,
+    ticket: TicketOnKnot,
+    state: "open" | "closed" | "completed",
+  ) =>
+    api.writeRecord({
+      operation,
+      credential,
+      repository: ticket.repository,
+      nsid: "com.atproto.repo.putRecord",
+      body: {
+        repo: ticket.repository.repoDid,
+        collection: TICKET,
+        rkey: String(ticket.number),
+        swapRecord: ticket.current.cid,
+        record: { ...ticket.stored, state },
+      },
+    });
+
+  /** As Tangled's Rust SDK merges (`MergePull::run`): the target's tip, the merge, then the ticket. */
+  const merge = Effect.fn("TangledPullRequestProvider.merge")(function* (
+    credential: TangledApi.TangledCredential,
+    ticket: TicketOnKnot,
+    branch: string,
+    input: {
+      readonly mergeMethod?: PullRequestMergeMethod | undefined;
+      readonly expectedHeadSha?: string | undefined;
+    },
+  ) {
+    const operation = "merge";
+    const { repository, number } = ticket;
+    const method = input.mergeMethod ?? "merge";
+    if (method === "fast-forward") return yield* unsupported(operation, "A fast-forward merge");
+    const patch = Option.getOrUndefined(
+      yield* api.latestPatch(repository.repoDid, number).pipe(Effect.mapError(fromApi(operation))),
+    );
+    if (patch === undefined)
+      return yield* failure(operation, `Pull request #${number} has no changes to merge.`);
+    if (input.expectedHeadSha !== undefined && input.expectedHeadSha !== patch.head.oid)
+      return yield* failure(
+        operation,
+        `Pull request #${number} has changes newer than the ones shown. Refresh and try again.`,
+      );
+    const title = (ticket.stored.title as { readonly text?: unknown } | undefined)?.text;
+    // The `tangled` CLI's message, for the styles that make a commit.
+    const message =
+      typeof title === "string" && title.trim() !== ""
+        ? `Merge pull request #${number}\n\n${title.trim()}`
+        : `Merge pull request #${number}`;
+    const style =
+      method === "rebase"
+        ? { $type: `${MERGE_STYLE}#mergeStyleRebase` }
+        : {
+            $type: `${MERGE_STYLE}#${method === "squash" ? "mergeStyleSquash" : "mergeStyleMerge"}`,
+            commit: { message },
+          };
+    const tip = yield* api
+      .branchTip(repository.repoDid, branch)
+      .pipe(
+        Effect.mapError(
+          fromApi(operation, (cause) =>
+            cause.reason === "not-found" ? `${branch} was not found on Tangled.` : cause.detail,
+          ),
+        ),
+      );
+    yield* api
+      .mergeCommit({
+        credential,
+        repository,
+        body: {
+          target: { repo: repository.repoDid, branch, commit: tip },
+          source: { repo: patch.source?.repo ?? repository.repoDid, commit: patch.head.oid },
+          style,
+        },
+      })
+      .pipe(Effect.mapError((cause) => mergeRefusal(cause, number, branch, repository)));
+    // The code is on the target branch now; the merge is never sent again.
+    yield* putState(operation, credential, ticket, "completed").pipe(
+      Effect.catchIf(
+        (cause) => cause.operation === "attest",
+        (cause) =>
+          Effect.logWarning("Tangled pull request marked merged without attestation", {
+            detail: cause.detail,
+          }),
+      ),
+      Effect.mapError((cause) =>
+        failure(
+          operation,
+          "The pull request was merged, but Tangled still shows it open. Mark it merged on tangled.org.",
+          "failed",
+          cause,
+        ),
+      ),
+    );
+  });
+
+  const mergeRefusal = (
+    cause: TangledApi.TangledApiError,
+    number: number,
+    branch: string,
+    repository: TangledApi.TangledRepository,
+  ) => {
+    const said = (detail: string, reason: PullRequestProviderError["reason"] = "failed") =>
+      failure("merge", detail, reason, cause);
+    if (cause.error === "MergeConflict")
+      return said(
+        `Pull request #${number} conflicts with ${branch}. Resolve the conflicts and push again.`,
+      );
+    if (cause.error === "PushRejected")
+      return said(`${branch} moved while merging. Refresh and try again.`);
+    if (cause.reason === "unauthenticated")
+      return said(
+        `Tangled refused the saved handle and app password. Check them in ${SETTINGS_PATH}.`,
+        "unauthenticated",
+      );
+    if (cause.reason === "forbidden")
+      return said(
+        `Tangled did not let this account merge into ${repository.owner}/${repository.name}.`,
+        "forbidden",
+      );
+    // Past the server, a failure cannot say whether the merge happened (the SDK's MaybeWritten).
+    if (cause.status === null || cause.status >= 500)
+      return said(
+        "Tangled did not confirm the merge, and it may have gone through. Refresh before trying again.",
+      );
+    return fromApi("merge")(cause);
+  };
+
   const unsupported = (operation: string, what: string) =>
     Effect.fail(failure(operation, `${what} is not supported on Tangled yet.`));
 
@@ -468,14 +635,17 @@ export const make = Effect.gen(function* () {
           `Pull request #${input.number} was opened from a patch, not a pushed branch, which T3 Code cannot show yet.`,
         );
       // The knot answers only for commits it holds, which a fork's are not.
-      const [stats, viewerSignedIn] = yield* Effect.all(
+      const [stats, viewerSignedIn, mergeability] = yield* Effect.all(
         [
           api
             .diffStats(pull.repository, patch.base.oid, patch.head.oid)
             .pipe(Effect.orElseSucceed(() => null)),
           signedIn,
+          pull.state === "open"
+            ? mergeabilityOf(pull.repository, pull.targetBranch, patch)
+            : Effect.succeed("unknown" as const),
         ],
-        { concurrency: 2 },
+        { concurrency: 3 },
       );
       const detail: ProviderChangeRequestDetail = {
         ...summary,
@@ -488,7 +658,8 @@ export const make = Effect.gen(function* () {
         closedAt: null,
         reviewers: [],
         checks: [],
-        mergeCapabilities: NO_MERGE,
+        mergeability,
+        mergeCapabilities: pull.state === "open" ? ALL_MERGES : NO_MERGE,
         viewerPermissions: permissionsOf(pull.state, viewerSignedIn),
       };
       return detail;
@@ -585,42 +756,36 @@ export const make = Effect.gen(function* () {
 
     runAction: Effect.fn("TangledPullRequestProvider.runAction")(function* (input) {
       const operation = input.action;
-      if (input.action !== "close" && input.action !== "reopen")
+      if (input.action !== "close" && input.action !== "reopen" && input.action !== "merge")
         return yield* unsupported(operation, `The ${input.action} action`);
       const credential = yield* credentialFor(operation);
       const repository = yield* repositoryOf(operation, input);
-      const rkey = String(input.number);
       // As Tangled's SDK edits a ticket: the knot's own copy, its editor field dropped, put back
       // over the version read.
       const current = yield* api
-        .knotRecord(repository, TICKET, rkey)
+        .knotRecord(repository, TICKET, String(input.number))
         .pipe(Effect.mapError(fromApi(operation)));
       const { [EDITOR_FIELD]: _editor, ...stored } = current.value;
-      if (stored.targetBranch === undefined)
+      if (typeof stored.targetBranch !== "string")
         return yield* failure(
           operation,
           `Pull request #${input.number} was not found on Tangled.`,
           "not-found",
         );
-      const wanted = input.action === "close" ? "closed" : "open";
-      if (stored.state === wanted) return;
       if (stored.state === "completed")
         return yield* failure(operation, `Pull request #${input.number} is already merged.`);
-      yield* api
-        .writeRecord({
-          operation,
-          credential,
-          repository,
-          nsid: "com.atproto.repo.putRecord",
-          body: {
-            repo: repository.repoDid,
-            collection: TICKET,
-            rkey,
-            swapRecord: current.cid,
-            record: { ...stored, state: wanted },
-          },
-        })
-        .pipe(
+      const target = { repository, number: input.number, current, stored };
+      if (input.action === "merge") {
+        if (stored.state !== "open")
+          return yield* failure(
+            operation,
+            `Pull request #${input.number} is closed. Reopen it before merging.`,
+          );
+        yield* merge(credential, target, stored.targetBranch, input);
+      } else {
+        const wanted = input.action === "close" ? "closed" : "open";
+        if (stored.state === wanted) return;
+        yield* putState(operation, credential, target, wanted).pipe(
           Effect.mapError(
             fromApi(operation, (cause) =>
               cause.error === "InvalidSwap"
@@ -629,6 +794,8 @@ export const make = Effect.gen(function* () {
             ),
           ),
         );
+      }
+      yield* api.forgetLatestPatch(repository.repoDid, input.number);
     }),
 
     comment: Effect.fn("TangledPullRequestProvider.comment")(function* (input) {

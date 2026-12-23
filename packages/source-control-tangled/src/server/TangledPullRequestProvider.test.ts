@@ -25,6 +25,7 @@ const HEAD = "650751cbbbf9bde4f198e380d9f54c7063f28471";
 const BASE = "5e76b119d4e3974cc1147b495144cbec640765dd";
 const FIRST = "87f96b4a80404131f528ea9066af07d6d37b4ffc";
 const CHANGE = "d10f2625151f36f3999cd693ad4d530d6c4af323";
+const TIP = "56e0484bb29f7179a0ff5a1c3e1b7d2c9a8f0e11";
 const ref = { cwd: "/elsewhere", repository: "noetic.work/cozysky", host: "tangled.org" };
 const ticket = (number: number) => `at://${REPO_DID}/org.tangled.track.ticket/${number}`;
 
@@ -82,6 +83,9 @@ function setup(options: {
   readonly saved?: boolean;
   readonly series?: string;
   readonly oids?: { readonly base: string; readonly head: string };
+  readonly conflicted?: boolean;
+  readonly mergeCommit?: () => Response;
+  readonly markTicket?: () => Response;
 }) {
   const sent: Array<Sent> = [];
   const json = (body: unknown, status = 200) => Response.json(body, { status });
@@ -177,7 +181,28 @@ function setup(options: {
           },
         });
       case `${KNOT}/xrpc/com.atproto.repo.putRecord`:
-        return json({ uri: ticket(26), cid: "bafyreiclosed", "x-tngl-change": CHANGE });
+        return (
+          options.markTicket?.() ??
+          json({ uri: ticket(26), cid: "bafyreiclosed", "x-tngl-change": CHANGE })
+        );
+      case "https://api.tangled.org/xrpc/org.tangled.temp.git.getRef":
+        return param("ref") === "refs/heads/main"
+          ? json({ name: "refs/heads/main", oid: TIP, message: "m", totalCommits: 9 })
+          : json({ error: "RefNotFound", message: "git reference not found" }, 404);
+      case "https://api.tangled.org/xrpc/org.tangled.temp.git.mergeCheck":
+        // Commit ids only: a branch name is refused.
+        return param("target") === TIP && param("source") === oids.head
+          ? json(
+              options.conflicted
+                ? {
+                    isConflicted: true,
+                    conflicts: [{ filename: "web/a.ts", reason: "content" }],
+                  }
+                : { conflicts: [], isConflicted: false },
+            )
+          : json({ error: "InvalidRequest", message: "bad revision" }, 400);
+      case "https://api.tangled.org/xrpc/org.tangled.temp.git.mergeCommit":
+        return options.mergeCommit?.() ?? new Response(null, { status: 200 });
       case `${KNOT}/xrpc/com.atproto.repo.createRecord`:
         return json({
           uri: `at://${REPO_DID}/org.tangled.feed.comment/3n5cxyz`,
@@ -319,11 +344,11 @@ describe("TangledPullRequestProvider", () => {
         ],
         ["op/blood", HEAD, 316, 2, 6],
       );
-      assert.strictEqual(detail.mergeability, "unknown");
+      assert.strictEqual(detail.mergeability, "mergeable");
       assert.deepStrictEqual(detail.mergeCapabilities, {
-        merge: false,
-        squash: false,
-        rebase: false,
+        merge: true,
+        squash: true,
+        rebase: true,
       });
       assert.deepStrictEqual(
         [detail.viewerPermissions.actions, detail.viewerPermissions.comment],
@@ -338,7 +363,16 @@ describe("TangledPullRequestProvider", () => {
       const mine = yield* read.pipe(Effect.provide(signedIn.layer));
       assert.deepStrictEqual(
         [mine.viewerPermissions.actions, mine.viewerPermissions.comment],
-        [["close"], true],
+        [["merge", "close"], true],
+      );
+
+      const conflicted = setup({ conflicted: true });
+      const clash = yield* read.pipe(Effect.provide(conflicted.layer));
+      assert.strictEqual(clash.mergeability, "conflicting");
+      const check = conflicted.sent.find((request) => request.url.pathname.endsWith(".mergeCheck"));
+      assert.deepStrictEqual(
+        [check?.url.searchParams.getAll("repos"), check?.url.searchParams.get("target")],
+        [[REPO_DID], TIP],
       );
     });
   });
@@ -512,6 +546,107 @@ describe("TangledPullRequestProvider", () => {
     }).pipe(Effect.provide(layer));
   });
 
+  it.effect.each([
+    [
+      "merge",
+      {
+        $type: "org.tangled.temp.git.mergeCommit#mergeStyleMerge",
+        commit: { message: "Merge pull request #26\n\nweb: add blood" },
+      },
+    ],
+    [
+      "squash",
+      {
+        $type: "org.tangled.temp.git.mergeCommit#mergeStyleSquash",
+        commit: { message: "Merge pull request #26\n\nweb: add blood" },
+      },
+    ],
+    ["rebase", { $type: "org.tangled.temp.git.mergeCommit#mergeStyleRebase" }],
+  ] as const)(
+    "merges with %s as Tangled's Rust SDK does: the tip, the merge, then the ticket",
+    ([mergeMethod, style]) => {
+      const { writes, sent, layer } = setup({ saved: true });
+      return Effect.gen(function* () {
+        yield* (yield* provider).runAction({
+          ...ref,
+          number: 26,
+          action: "merge",
+          mergeMethod,
+          expectedHeadSha: HEAD,
+        });
+        const steps = sent
+          .filter(
+            (request) => request.url.pathname.endsWith(".getRef") || writes().includes(request),
+          )
+          .map((request) => [request.method, pathOf(request)]);
+        assert.deepStrictEqual(steps, [
+          ["GET", "https://api.tangled.org/xrpc/org.tangled.temp.git.getRef"],
+          ["POST", `${PDS}/xrpc/com.atproto.server.createSession`],
+          ["GET", `${PDS}/xrpc/com.atproto.server.getServiceAuth`],
+          ["POST", "https://api.tangled.org/xrpc/org.tangled.temp.git.mergeCommit"],
+          ["GET", `${PDS}/xrpc/com.atproto.server.getServiceAuth`],
+          ["POST", `${KNOT}/xrpc/com.atproto.repo.putRecord`],
+          ["POST", `${PDS}/xrpc/com.atproto.repo.putRecord`],
+        ]);
+        const [, mint, merge, , mark] = writes();
+        // The merge is a push to the knot: a token for the knot's DID, granting receivePack.
+        assert.deepStrictEqual(
+          [mint?.url.searchParams.get("aud"), mint?.url.searchParams.get("lxm")],
+          ["did:web:knot1.tangled.sh", "org.tangled.git.receivePack"],
+        );
+        assert.strictEqual(merge?.authorization, "Bearer service-org.tangled.git.receivePack");
+        assert.deepStrictEqual(merge?.body, {
+          target: { repo: REPO_DID, branch: "main", commit: TIP },
+          source: { repo: REPO_DID, commit: HEAD },
+          style,
+        });
+        assert.deepStrictEqual(
+          (mark?.body as { swapRecord: string; record: { state: string } } | undefined)?.record
+            .state,
+          "completed",
+        );
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect("a refused merge says why and leaves the ticket alone", () => {
+    const { writes, layer } = setup({
+      saved: true,
+      mergeCommit: () =>
+        Response.json({ error: "MergeConflict", message: "conflict" }, { status: 409 }),
+    });
+    return Effect.gen(function* () {
+      const failure = yield* (yield* provider)
+        .runAction({ ...ref, number: 26, action: "merge", mergeMethod: "squash" })
+        .pipe(Effect.flip);
+      assert.strictEqual(
+        failure.detail,
+        "Pull request #26 conflicts with main. Resolve the conflicts and push again.",
+      );
+      assert.isFalse(writes().some((request) => request.url.origin === KNOT));
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("a merge the ticket does not show says so, and is not sent again", () => {
+    const { writes, layer } = setup({
+      saved: true,
+      markTicket: () => Response.json({ error: "InternalServerError" }, { status: 500 }),
+    });
+    return Effect.gen(function* () {
+      const failure = yield* (yield* provider)
+        .runAction({ ...ref, number: 26, action: "merge", mergeMethod: "rebase" })
+        .pipe(Effect.flip);
+      assert.strictEqual(
+        failure.detail,
+        "The pull request was merged, but Tangled still shows it open. Mark it merged on tangled.org.",
+      );
+      assert.strictEqual(
+        writes().filter((request) => request.url.pathname.endsWith(".mergeCommit")).length,
+        1,
+      );
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("asks for an account before writing anything", () => {
     const { writes, layer } = setup({});
     return Effect.gen(function* () {
@@ -519,6 +654,7 @@ describe("TangledPullRequestProvider", () => {
       for (const write of [
         tangled.comment({ ...ref, number: 26, body: "Looks right." }),
         tangled.runAction({ ...ref, number: 26, action: "close" }),
+        tangled.runAction({ ...ref, number: 26, action: "merge", mergeMethod: "merge" }),
       ]) {
         const failure = yield* Effect.flip(write);
         assert.strictEqual(failure.reason, "unauthenticated");

@@ -239,9 +239,9 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["Create an API token", msg("Create an API token")],
   ["Your atproto handle, e.g. alice.tngl.sh.", msg("Your atproto handle, e.g. alice.tngl.sh.")],
   [
-    "An app password from your account's server. Used to open, comment on and close pull requests.",
+    "An app password from your account's server. Used to open, comment on, merge and close pull requests.",
     msg(
-      "An app password from your account's server. Used to open, comment on and close pull requests.",
+      "An app password from your account's server. Used to open, comment on, merge and close pull requests.",
     ),
   ],
   [
