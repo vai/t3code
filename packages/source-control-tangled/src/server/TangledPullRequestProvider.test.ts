@@ -1,0 +1,532 @@
+// oxlint-disable effecttsgo/node-builtin-import -- writes files into a real temp git checkout synchronously
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import { assert, describe, it } from "@effect/vitest";
+import { DEFAULT_SERVER_SETTINGS, GitCommandError } from "@t3tools/contracts";
+import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
+import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { HttpClient, HttpClientResponse } from "effect/http";
+
+import * as TangledApi from "./TangledApi.ts";
+import * as TangledPullRequestProvider from "./TangledPullRequestProvider.ts";
+
+const OWNER_DID = "did:plc:5duz24vzmrhqjgdaqki4l4wd";
+const USER_DID = "did:plc:ta6ioft6v3uh3vssrvboldcx";
+const OTHER_DID = "did:plc:qfpnj4og54vl56wngdriaxug";
+const GONE_DID = "did:plc:gonegonegonegonegonegone";
+const REPO_DID = "did:plc:pwxdytogaorac7ej5vg3gnxu";
+const KNOT = "https://knot1.tangled.sh";
+const PDS = "https://pds.example.test";
+const HEAD = "650751cbbbf9bde4f198e380d9f54c7063f28471";
+const BASE = "5e76b119d4e3974cc1147b495144cbec640765dd";
+const FIRST = "87f96b4a80404131f528ea9066af07d6d37b4ffc";
+const CHANGE = "d10f2625151f36f3999cd693ad4d530d6c4af323";
+const ref = { cwd: "/elsewhere", repository: "noetic.work/cozysky", host: "tangled.org" };
+const ticket = (number: number) => `at://${REPO_DID}/org.tangled.track.ticket/${number}`;
+
+const diffOf = (path: string, line: string) =>
+  `diff --git a/${path} b/${path}\nindex 48eb5ff4b..aab66ee7d 100644\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+${line}\n`;
+
+/** As tangled.org served `/pulls/5051/latest.patch` on 2026-12-23, trimmed. */
+const message = (sha: string, index: number, total: number, subject: string, diff: string) =>
+  [
+    `From ${sha} Mon Sep 17 00:00:00 2001`,
+    "From: oppiliappan <me@oppi.li>",
+    `Date: Wed, 23 Dec 2026 09:20:1${index} +0530`,
+    `Subject: [PATCH ${index}/${total}] ${subject}`,
+    "",
+    "Signed-off-by: oppiliappan <me@oppi.li>",
+    "---",
+    " a | 2 +-",
+    " 1 file changed, 1 insertion(+), 1 deletion(-)",
+    "",
+    `${diff}-- `,
+    "knotmirror 0.0.1",
+    "",
+    "",
+  ].join("\n");
+const ONE_COMMIT = message(HEAD, 1, 1, "web: syntax: add blood grammar", diffOf("web/a.ts", "new"));
+const TWO_COMMITS =
+  message(FIRST, 1, 2, "knot2: detect blood files", diffOf("knot2/langs.rs", "first")) +
+  message(HEAD, 2, 2, "web: syntax: add blood grammar", diffOf("web/a.ts", "second"));
+
+/** Shapes as Tangled answered them on 2026-12-23, trimmed. */
+const pull = (number: number, state: string, author: string) => ({
+  uri: ticket(number),
+  cid: "bafyrei",
+  author,
+  state,
+  commentCount: 1,
+  value: {
+    $type: "org.tangled.track.ticket",
+    title: { $type: "org.tangled.markup.markdown#inline", text: `Pull ${number}` },
+    state,
+    targetBranch: "main",
+    createdAt: `2026-12-2${number % 10}T04:42:54Z`,
+    "x-tngl-editor": author,
+  },
+});
+
+interface Sent {
+  readonly method: string;
+  readonly url: URL;
+  readonly authorization: string | undefined;
+  readonly body: unknown;
+}
+
+function setup(options: {
+  readonly saved?: boolean;
+  readonly series?: string;
+  readonly oids?: { readonly base: string; readonly head: string };
+}) {
+  const sent: Array<Sent> = [];
+  const json = (body: unknown, status = 200) => Response.json(body, { status });
+  const oids = options.oids ?? { base: BASE, head: HEAD };
+  const respond = (url: URL): Response => {
+    const at = `${url.origin}${url.pathname}`;
+    const param = (name: string) => url.searchParams.get(name);
+    switch (at) {
+      case "https://api.tangled.org/xrpc/blue.microcosm.identity.resolveMiniDoc": {
+        const known: Record<string, unknown> = {
+          "noetic.work": { did: OWNER_DID, handle: "noetic.work", pds: "https://org.tngl.sh/" },
+          [USER_DID]: { did: USER_DID, handle: "vai.noetic.work", pds: `${PDS}/` },
+          "vai.noetic.work": { did: USER_DID, handle: "vai.noetic.work", pds: `${PDS}/` },
+          [OTHER_DID]: { did: OTHER_DID, handle: "oppi.li", pds: "https://pds.oppi.li/" },
+        };
+        const found = known[param("identifier") ?? ""];
+        return found === undefined
+          ? json({ error: "NotFound", message: "identity not found" }, 404)
+          : json(found);
+      }
+      case "https://api.tangled.org/xrpc/org.tangled.temp.repo.getRepoByName":
+        return json({
+          uri: `at://${REPO_DID}/org.tangled.repo.manifest/self`,
+          knot: "knot1.tangled.sh",
+        });
+      case "https://api.tangled.org/xrpc/org.tangled.repo.listPulls":
+        return param("cursor") === "0006634547565f40"
+          ? json({ items: [pull(24, "closed", USER_DID)] })
+          : json({
+              items: [pull(26, "completed", OTHER_DID), pull(25, "open", GONE_DID)],
+              cursor: "0006634547565f40",
+              total: 3,
+            });
+      case "https://api.tangled.org/xrpc/org.tangled.temp.review.listPatches":
+        return json({
+          items: [
+            {
+              uri: `at://${REPO_DID}/org.tangled.review.patch/bafyreipatch`,
+              value: {
+                $type: "org.tangled.review.patch",
+                base: { $type: "org.tangled.git.oid", oid: oids.base },
+                head: { $type: "org.tangled.git.oid", oid: oids.head },
+                createdAt: "2026-12-26T04:42:55Z",
+                ticket: param("ticket")?.split("/").at(-1),
+                source: { branch: "op/blood", repo: REPO_DID },
+              },
+            },
+          ],
+          total: 1,
+        });
+      case "https://api.tangled.org/xrpc/org.tangled.track.getTicketView":
+        return json({
+          author: { did: OTHER_DID, handle: "oppi.li" },
+          body: { $type: "org.tangled.markup.markdown", text: "Adds the grammar." },
+          cid: "bafyreiticket",
+          createdAt: "2026-12-23T04:42:54Z",
+          state: "open",
+          targetBranch: "main",
+          title: { $type: "org.tangled.markup.markdown#inline", text: "web: add blood" },
+          uri: param("uri"),
+        });
+      case "https://api.tangled.org/xrpc/org.tangled.feed.listComments":
+        return json({
+          items: [
+            {
+              uri: `at://${REPO_DID}/org.tangled.feed.comment/3n5csnsemfhpe`,
+              cid: "bafyreicomment",
+              body: { $type: "org.tangled.markup.markdown", text: "lgtm" },
+              createdAt: "2026-12-23T05:13:42Z",
+              editor: OTHER_DID,
+              subject: { uri: param("subject"), cid: "bafyreiticket" },
+            },
+          ],
+          total: 1,
+        });
+      case "https://tangled.org/noetic.work/cozysky/pulls/26/latest.patch":
+        return new Response(options.series ?? ONE_COMMIT, {
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      case `${KNOT}/xrpc/org.tangled.git.getDiff`:
+        return json({ stats: { insertions: 316, deletions: 2, filesChanged: 6 }, diffs: [] });
+      case `${KNOT}/xrpc/com.atproto.repo.getRecord`:
+        return json({
+          uri: ticket(26),
+          cid: "bafyreiknot",
+          value: {
+            $type: "org.tangled.track.ticket",
+            title: { $type: "org.tangled.markup.markdown#inline", text: "web: add blood" },
+            state: "open",
+            targetBranch: "main",
+            createdAt: "2026-12-23T04:42:54Z",
+            "x-tngl-editor": OTHER_DID,
+          },
+        });
+      case `${KNOT}/xrpc/com.atproto.repo.putRecord`:
+        return json({ uri: ticket(26), cid: "bafyreiclosed", "x-tngl-change": CHANGE });
+      case `${KNOT}/xrpc/com.atproto.repo.createRecord`:
+        return json({
+          uri: `at://${REPO_DID}/org.tangled.feed.comment/3n5cxyz`,
+          cid: "bafyreinew",
+          "x-tngl-change": CHANGE,
+        });
+      case `${PDS}/xrpc/com.atproto.server.createSession`:
+        return json({ accessJwt: "access-jwt", did: USER_DID, handle: "vai.noetic.work" });
+      case `${PDS}/xrpc/com.atproto.server.getServiceAuth`:
+        return json({ token: `service-${param("lxm")}` });
+      case `${PDS}/xrpc/com.atproto.repo.putRecord`:
+        return json({ uri: `at://${USER_DID}/org.tangled.graph.attestation/x`, cid: "bafyrei" });
+    }
+    return json({ error: "MethodNotImplemented", message: at }, 501);
+  };
+  const http = HttpClient.make((request, url) =>
+    Effect.sync(() => {
+      const text =
+        request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "";
+      sent.push({
+        method: request.method,
+        url,
+        authorization: request.headers.authorization,
+        body: text === "" ? undefined : JSON.parse(text),
+      });
+      return HttpClientResponse.fromWeb(request, respond(url));
+    }),
+  );
+  const settings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    sourceControlHosts: options.saved
+      ? { tangled: { handle: "vai.noetic.work", appPassword: "app-pass-word" } }
+      : {},
+  };
+  const api = TangledApi.layer.pipe(Layer.provide(Layer.succeed(HttpClient.HttpClient, http)));
+  // A project that is not a git checkout, as one read without a checkout may be.
+  const notGit = (operation: string) =>
+    Effect.fail(
+      new GitCommandError({ operation, command: "git", cwd: ref.cwd, detail: "not a repository" }),
+    );
+  const layer = Layer.merge(
+    api,
+    TestSourceControlHost.layer({
+      settings,
+      git: {
+        execute: (input) => notGit(input.operation),
+        resolvePrimaryRemoteName: () => notGit("resolvePrimaryRemoteName"),
+      },
+    }),
+  );
+  const writes = () =>
+    sent.filter((request) => request.method === "POST" || request.authorization !== undefined);
+  return { sent, writes, layer, api };
+}
+
+const provider = TangledPullRequestProvider.make;
+const pathOf = (request: Sent | undefined) =>
+  request === undefined ? undefined : `${request.url.origin}${request.url.pathname}`;
+
+describe("TangledPullRequestProvider", () => {
+  it.effect("lists pull requests page by page, merged as Tangled's completed", () => {
+    const { sent, layer } = setup({});
+    return Effect.gen(function* () {
+      const tangled = yield* provider;
+      const input = {
+        ...ref,
+        state: "all",
+        involvement: "all",
+        viewer: "vai.noetic.work",
+      } as const;
+      const first = yield* tangled.listChangeRequests({ ...input, limit: 2 });
+      assert.deepStrictEqual(
+        first.items.map((item) => [item.number, item.state, item.author?.login, item.headBranch]),
+        [
+          [26, "merged", "oppi.li", "op/blood"],
+          // A DID that no longer resolves is shown as itself.
+          [25, "open", GONE_DID, "op/blood"],
+        ],
+      );
+      assert.strictEqual(first.items[0]?.url, "https://tangled.org/noetic.work/cozysky/pulls/26");
+      // The newest round is newer than the ticket, so it is when the pull request last moved.
+      assert.strictEqual(first.items[0]?.updatedAt, "2026-12-26T04:42:55.000Z");
+      assert.deepStrictEqual(
+        [first.truncated, first.continues, first.resumeAfter],
+        [true, true, "0006634547565f40"],
+      );
+
+      const second = yield* tangled.listChangeRequests({
+        ...input,
+        limit: 2,
+        cursor: {
+          updatedBefore: first.items[1]!.updatedAt,
+          delivered: 2,
+          resumeAfter: "0006634547565f40",
+        },
+      });
+      assert.deepStrictEqual(
+        second.items.map((item) => [item.number, item.state]),
+        [[24, "closed"]],
+      );
+      assert.strictEqual(second.continues, false);
+      const listings = sent.filter((request) => request.url.pathname.endsWith(".listPulls"));
+      assert.deepStrictEqual(
+        listings.map((request) => request.url.searchParams.get("cursor")),
+        [null, "0006634547565f40"],
+      );
+
+      // The index ignores `author`, so the viewer's own are picked out here.
+      const mine = yield* tangled.listChangeRequests({
+        ...input,
+        involvement: "authored",
+        limit: 2,
+      });
+      assert.deepStrictEqual(mine.items, []);
+      const asked = sent.filter((request) => request.url.pathname.endsWith(".listPulls")).at(-1);
+      assert.strictEqual(asked?.url.searchParams.get("author"), USER_DID);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("reads a pull request's detail, and what the viewer may do with it", () => {
+    const signedOut = setup({});
+    const signedIn = setup({ saved: true });
+    const read = Effect.gen(function* () {
+      return yield* (yield* provider).getChangeRequest({ ...ref, number: 26 });
+    });
+    return Effect.gen(function* () {
+      const detail = yield* read.pipe(Effect.provide(signedOut.layer));
+      assert.deepStrictEqual(
+        [detail.title, detail.body, detail.author?.login, detail.state, detail.baseBranch],
+        ["web: add blood", "Adds the grammar.", "oppi.li", "open", "main"],
+      );
+      assert.deepStrictEqual(
+        [
+          detail.headBranch,
+          detail.headSha,
+          detail.additions,
+          detail.deletions,
+          detail.changedFiles,
+        ],
+        ["op/blood", HEAD, 316, 2, 6],
+      );
+      assert.strictEqual(detail.mergeability, "unknown");
+      assert.deepStrictEqual(detail.mergeCapabilities, {
+        merge: false,
+        squash: false,
+        rebase: false,
+      });
+      assert.deepStrictEqual(
+        [detail.viewerPermissions.actions, detail.viewerPermissions.comment],
+        [[], false],
+      );
+      const stats = signedOut.sent.find((request) => request.url.pathname.endsWith(".getDiff"));
+      assert.deepStrictEqual(
+        [stats?.url.searchParams.get("base"), stats?.url.searchParams.get("head")],
+        [BASE, HEAD],
+      );
+
+      const mine = yield* read.pipe(Effect.provide(signedIn.layer));
+      assert.deepStrictEqual(
+        [mine.viewerPermissions.actions, mine.viewerPermissions.comment],
+        [["close"], true],
+      );
+    });
+  });
+
+  it.effect("reads the conversation and the round's commits from its patch series", () => {
+    const { layer } = setup({ series: TWO_COMMITS });
+    return Effect.gen(function* () {
+      const activity = yield* (yield* provider).getChangeRequestActivity({ ...ref, number: 26 });
+      assert.deepStrictEqual(
+        activity.comments.map((comment) => [
+          comment.author?.login,
+          comment.body,
+          comment.createdAt,
+        ]),
+        [["oppi.li", "lgtm", "2026-12-23T05:13:42.000Z"]],
+      );
+      assert.strictEqual(activity.commentCount, 1);
+      assert.deepStrictEqual(
+        activity.commits.map((commit) => [
+          commit.oid,
+          commit.messageHeadline,
+          commit.committedDate,
+        ]),
+        [
+          [FIRST, "knot2: detect blood files", "2026-12-23T03:50:11.000Z"],
+          [HEAD, "web: syntax: add blood grammar", "2026-12-23T03:50:12.000Z"],
+        ],
+      );
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect(
+    "without the commits at hand, shows a one-commit round and refuses to stitch several",
+    () =>
+      Effect.gen(function* () {
+        const one = setup({ series: ONE_COMMIT });
+        const diff = yield* provider.pipe(
+          Effect.flatMap((tangled) => tangled.getDiff({ ...ref, number: 26 })),
+          Effect.provide(one.layer),
+        );
+        assert.strictEqual(diff.patch, diffOf("web/a.ts", "new"));
+        assert.strictEqual(diff.truncated, false);
+
+        const two = setup({ series: TWO_COMMITS });
+        const tangled = yield* provider.pipe(Effect.provide(two.layer));
+        const whole = yield* tangled
+          .getDiff({ ...ref, number: 26 })
+          .pipe(Effect.flip, Effect.provide(two.layer));
+        assert.strictEqual(
+          whole.detail,
+          "Open the repository in T3 Code to see this pull request's whole diff.",
+        );
+        const commit = yield* tangled
+          .getDiff({ ...ref, number: 26, commit: FIRST.slice(0, 12) })
+          .pipe(Effect.provide(two.layer));
+        assert.strictEqual(commit.patch, diffOf("knot2/langs.rs", "first"));
+      }),
+  );
+
+  it.effect("diffs the round in the checkout when it holds both commits", () =>
+    Effect.gen(function* () {
+      const host = yield* SourceControlHost.SourceControlHost;
+      const cwd = yield* Effect.acquireRelease(
+        Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-tangled-diff-"))),
+        (directory) =>
+          Effect.sync(() => NodeFS.rmSync(directory, { recursive: true, force: true })),
+      );
+      const git = (...args: string[]) =>
+        host.git
+          .execute({ operation: "TangledPullRequestProvider.test", cwd, args })
+          .pipe(Effect.map((result) => result.stdout.trim()));
+      const commit = (path: string, contents: string) =>
+        Effect.gen(function* () {
+          NodeFS.writeFileSync(NodePath.join(cwd, path), contents);
+          yield* git("add", "-A");
+          yield* git("commit", "-m", `Write ${path}`);
+          return yield* git("rev-parse", "HEAD");
+        });
+      yield* git("init", "--initial-branch=main");
+      yield* git("config", "user.email", "test@example.com");
+      yield* git("config", "user.name", "Test User");
+      const base = yield* commit("a.txt", "one\n");
+      yield* commit("a.txt", "two\n");
+      const head = yield* commit("b.txt", "three\n");
+
+      // The real-git host is the caller's; only Tangled is faked.
+      const { sent, api } = setup({ oids: { base, head }, series: TWO_COMMITS });
+      const diff = yield* provider.pipe(
+        Effect.flatMap((tangled) => tangled.getDiff({ ...ref, cwd, number: 26 })),
+        Effect.provide(api),
+      );
+      assert.include(diff.patch, "diff --git a/a.txt b/a.txt");
+      assert.include(diff.patch, "+two");
+      assert.include(diff.patch, "diff --git a/b.txt b/b.txt");
+      assert.isFalse(sent.some((request) => request.url.pathname.endsWith(".patch")));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        TestSourceControlHost.layerWithRealGit({
+          git: { resolvePrimaryRemoteName: () => Effect.succeed("origin") },
+        }),
+      ),
+    ),
+  );
+
+  it.effect("comments and closes as Tangled's SDK does: the knot's record, then its claim", () => {
+    const { writes, layer } = setup({ saved: true });
+    return Effect.gen(function* () {
+      const tangled = yield* provider;
+      yield* tangled.comment({ ...ref, number: 26, body: "Looks right." });
+      yield* tangled.runAction({ ...ref, number: 26, action: "close" });
+      assert.deepStrictEqual(
+        writes().map((request) => [request.method, pathOf(request), request.authorization]),
+        [
+          ["POST", `${PDS}/xrpc/com.atproto.server.createSession`, undefined],
+          ["GET", `${PDS}/xrpc/com.atproto.server.getServiceAuth`, "Bearer access-jwt"],
+          [
+            "POST",
+            `${KNOT}/xrpc/com.atproto.repo.createRecord`,
+            "Bearer service-com.atproto.repo.createRecord",
+          ],
+          ["POST", `${PDS}/xrpc/com.atproto.repo.putRecord`, "Bearer access-jwt"],
+          ["GET", `${PDS}/xrpc/com.atproto.server.getServiceAuth`, "Bearer access-jwt"],
+          [
+            "POST",
+            `${KNOT}/xrpc/com.atproto.repo.putRecord`,
+            "Bearer service-com.atproto.repo.putRecord",
+          ],
+          ["POST", `${PDS}/xrpc/com.atproto.repo.putRecord`, "Bearer access-jwt"],
+        ],
+      );
+      const [, mint, comment, commentClaim, , close, closeClaim] = writes();
+      assert.strictEqual(mint?.url.searchParams.get("aud"), REPO_DID);
+      assert.deepStrictEqual(comment?.body, {
+        repo: REPO_DID,
+        collection: "org.tangled.feed.comment",
+        record: {
+          $type: "org.tangled.feed.comment",
+          subject: { $type: "com.atproto.repo.strongRef", uri: ticket(26), cid: "bafyreiticket" },
+          body: { $type: "org.tangled.markup.markdown", text: "Looks right." },
+          createdAt: "1970-01-01T00:00:00.000Z",
+        },
+      });
+      assert.deepStrictEqual((commentClaim?.body as { record: unknown } | undefined)?.record, {
+        $type: "org.tangled.graph.attestation",
+        subject: { uri: `at://${REPO_DID}/org.tangled.feed.comment/3n5cxyz`, cid: "bafyreinew" },
+        change: CHANGE,
+        createdAt: "1970-01-01T00:00:00.000Z",
+      });
+      // The knot's own copy, its editor field dropped, put back over the version read.
+      assert.deepStrictEqual(close?.body, {
+        repo: REPO_DID,
+        collection: "org.tangled.track.ticket",
+        rkey: "26",
+        swapRecord: "bafyreiknot",
+        record: {
+          $type: "org.tangled.track.ticket",
+          title: { $type: "org.tangled.markup.markdown#inline", text: "web: add blood" },
+          state: "closed",
+          targetBranch: "main",
+          createdAt: "2026-12-23T04:42:54Z",
+        },
+      });
+      assert.deepStrictEqual(
+        (closeClaim?.body as { record: { subject: unknown } } | undefined)?.record.subject,
+        {
+          uri: ticket(26),
+          cid: "bafyreiclosed",
+        },
+      );
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("asks for an account before writing anything", () => {
+    const { writes, layer } = setup({});
+    return Effect.gen(function* () {
+      const tangled = yield* provider;
+      for (const write of [
+        tangled.comment({ ...ref, number: 26, body: "Looks right." }),
+        tangled.runAction({ ...ref, number: 26, action: "close" }),
+      ]) {
+        const failure = yield* Effect.flip(write);
+        assert.strictEqual(failure.reason, "unauthenticated");
+        assert.include(failure.detail, "Settings → Source control & issues → Tangled");
+      }
+      const viewer = yield* Effect.flip(tangled.getViewer({ cwd: ref.cwd }));
+      assert.strictEqual(viewer.reason, "unauthenticated");
+      assert.deepStrictEqual(writes(), []);
+    }).pipe(Effect.provide(layer));
+  });
+});

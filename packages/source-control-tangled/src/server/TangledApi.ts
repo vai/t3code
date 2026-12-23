@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Random from "effect/Random";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -17,6 +18,8 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 /** Tangled's index (Bobbin): public reads, no account. */
 const INDEX_ORIGIN = "https://api.tangled.org";
+const WEB_ORIGIN = "https://tangled.org";
+const ATTESTATION = "org.tangled.graph.attestation";
 const TIMEOUT = Duration.seconds(20);
 const NO_REDIRECT: RequestInit = { redirect: "manual" };
 const SESSION_LIFE = Duration.minutes(5);
@@ -55,14 +58,60 @@ const PullList = Schema.Struct({
     Schema.Struct({
       uri: Schema.String,
       state: Schema.String,
-      value: Schema.Struct({ title: Markup, targetBranch: Schema.optional(Schema.String) }),
+      /** The DID that opened it; absent when the index cannot tell. */
+      author: Schema.optional(Schema.String),
+      value: Schema.Struct({
+        title: Markup,
+        targetBranch: Schema.optional(Schema.String),
+        createdAt: Schema.String,
+      }),
     }),
   ),
+  cursor: Schema.optional(Schema.String),
 });
 const TicketView = Schema.Struct({
+  uri: Schema.String,
+  cid: Schema.String,
+  author: Schema.Struct({ did: Schema.String, handle: Schema.optional(Schema.String) }),
   title: Markup,
+  body: Schema.optional(Markup),
   state: Schema.String,
   targetBranch: Schema.optional(Schema.String),
+  createdAt: Schema.String,
+});
+const CommentList = Schema.Struct({
+  items: Schema.Array(
+    Schema.Struct({
+      uri: Schema.String,
+      body: Markup,
+      createdAt: Schema.String,
+      /** Who wrote it: a knot-hosted comment's uri names the repository, not the writer. */
+      editor: Schema.optional(Schema.String),
+    }),
+  ),
+  total: Schema.optional(Schema.Int),
+  cursor: Schema.optional(Schema.String),
+});
+const DiffStats = Schema.Struct({
+  stats: Schema.Struct({
+    insertions: Schema.Int,
+    deletions: Schema.Int,
+    filesChanged: Schema.Int,
+  }),
+});
+const KnotRecord = Schema.Struct({
+  uri: Schema.String,
+  cid: Schema.String,
+  value: Schema.Record(Schema.String, Schema.Unknown),
+});
+const RecordVersions = Schema.Struct({
+  versions: Schema.Array(Schema.Struct({ cid: Schema.String, changeId: Schema.String })),
+});
+/** A knot's answer to a write; `x-tngl-change` names the change the attestation claims. */
+const Written = Schema.Struct({
+  uri: Schema.String,
+  cid: Schema.String,
+  "x-tngl-change": Schema.optional(Schema.String),
 });
 const Oid = Schema.Struct({ oid: Schema.String });
 const PatchList = Schema.Struct({
@@ -90,7 +139,6 @@ const Session = Schema.Struct({
   handle: Schema.String,
 });
 const ServiceAuth = Schema.Struct({ token: Schema.String });
-const Created = Schema.Struct({ uri: Schema.String });
 
 export interface TangledRepository {
   /** As the remote or link names it: a handle or a DID, without `@`. */
@@ -105,8 +153,23 @@ export type TangledPullSummary = (typeof PullList.Type)["items"][number];
 export type TangledTicket = typeof TicketView.Type;
 export type TangledPatch = (typeof PatchList.Type)["items"][number]["value"];
 export type TangledSession = typeof Session.Type;
+export type TangledComments = typeof CommentList.Type;
+export type TangledRecord = typeof KnotRecord.Type;
 
 const ticketUri = (repoDid: string, number: number) => `at://${repoDid}/${TICKET}/${number}`;
+
+const TID_ALPHABET = "234567abcdefghijklmnopqrstuvwxyz";
+
+/** An atproto record key from the time: microseconds, then a 10-bit clock id, in base32-sort. */
+function tid(micros: number, clockId: number): string {
+  let value = (BigInt(Math.floor(micros)) << 10n) | BigInt(clockId & 1023);
+  let key = "";
+  for (let at = 0; at < 13; at++) {
+    key = TID_ALPHABET[Number(value & 31n)]! + key;
+    value >>= 5n;
+  }
+  return key;
+}
 
 /** The pull request number a ticket's at-uri ends in, or null when its record key is not one. */
 export function ticketNumber(uri: string): number | null {
@@ -124,9 +187,54 @@ export class TangledApi extends Context.Service<
     ) => Effect.Effect<TangledRepository, TangledApiError>;
     readonly listPulls: (
       repoDid: string,
-      status: "open" | "closed" | "completed" | undefined,
+      options: {
+        readonly status: "open" | "closed" | "completed" | undefined;
+        readonly limit: number;
+        readonly cursor?: string | undefined;
+        /** A DID. The index takes it but, as of 2026-12, still lists everyone's. */
+        readonly author?: string | undefined;
+      },
+    ) => Effect.Effect<
+      { readonly items: ReadonlyArray<TangledPullSummary>; readonly cursor: string | null },
+      TangledApiError
+    >;
+    /** A handle or a DID, resolved to both. */
+    readonly identity: (
+      identifier: string,
+    ) => Effect.Effect<{ readonly did: string; readonly handle: string }, TangledApiError>;
+    readonly comments: (
+      subject: string,
       limit: number,
-    ) => Effect.Effect<ReadonlyArray<TangledPullSummary>, TangledApiError>;
+    ) => Effect.Effect<TangledComments, TangledApiError>;
+    /** Line counts between two commits, from the knot's structural diff. */
+    readonly diffStats: (
+      repository: TangledRepository,
+      base: string,
+      head: string,
+    ) => Effect.Effect<(typeof DiffStats.Type)["stats"], TangledApiError>;
+    /** A pull request's newest round as `git format-patch` writes it: one message per commit. */
+    readonly latestPatchText: (
+      repository: TangledRepository,
+      number: number,
+    ) => Effect.Effect<string, TangledApiError>;
+    /** A record as the repository's knot holds it now. */
+    readonly knotRecord: (
+      repository: TangledRepository,
+      collection: string,
+      rkey: string,
+    ) => Effect.Effect<TangledRecord, TangledApiError>;
+    /**
+     * Writes a record on the knot, then claims it on the account's own server with an
+     * `org.tangled.graph.attestation`, as Tangled's SDK does. A failure after the knot took the
+     * write has the operation `attest`: the record is there, unclaimed.
+     */
+    readonly writeRecord: (input: {
+      readonly operation: string;
+      readonly credential: TangledCredential;
+      readonly repository: TangledRepository;
+      readonly nsid: string;
+      readonly body: unknown;
+    }) => Effect.Effect<{ readonly uri: string; readonly cid: string }, TangledApiError>;
     readonly ticket: (
       repoDid: string,
       number: number,
@@ -194,7 +302,11 @@ const decodeBranch = Schema.decodeEffect(Schema.fromJsonString(Branch));
 const decodeBranchList = Schema.decodeEffect(Schema.fromJsonString(BranchList));
 const decodeSession = Schema.decodeEffect(Schema.fromJsonString(Session));
 const decodeServiceAuth = Schema.decodeEffect(Schema.fromJsonString(ServiceAuth));
-const decodeCreated = Schema.decodeEffect(Schema.fromJsonString(Created));
+const decodeCommentList = Schema.decodeEffect(Schema.fromJsonString(CommentList));
+const decodeDiffStats = Schema.decodeEffect(Schema.fromJsonString(DiffStats));
+const decodeKnotRecord = Schema.decodeEffect(Schema.fromJsonString(KnotRecord));
+const decodeRecordVersions = Schema.decodeEffect(Schema.fromJsonString(RecordVersions));
+const decodeWritten = Schema.decodeEffect(Schema.fromJsonString(Written));
 
 /** @public */
 export const make = Effect.gen(function* () {
@@ -205,11 +317,17 @@ export const make = Effect.gen(function* () {
     readonly url: string;
     readonly body?: unknown;
     readonly token?: Redacted.Redacted<string>;
+    readonly accept?: string;
   }) {
     yield* Effect.annotateCurrentSpan({ "tangled.operation": input.operation });
     let request = (input.body === undefined ? HttpClientRequest.get : HttpClientRequest.post)(
       input.url,
-    ).pipe(HttpClientRequest.setHeaders({ accept: "application/json", "user-agent": "t3code" }));
+    ).pipe(
+      HttpClientRequest.setHeaders({
+        accept: input.accept ?? "application/json",
+        "user-agent": "t3code",
+      }),
+    );
     if (input.token !== undefined)
       request = HttpClientRequest.bearerToken(request, Redacted.value(input.token));
     if (input.body !== undefined) request = HttpClientRequest.bodyJsonUnsafe(request, input.body);
@@ -369,28 +487,19 @@ export const make = Effect.gen(function* () {
   );
   const session = (credential: TangledCredential) => Cache.get(sessions, sessionKey(credential));
 
-  const serviceToken = Effect.fn("TangledApi.serviceToken")(function* (
+  /** Calls the account's own server; a session it has since expired is signed in again, once. */
+  const asAccount = Effect.fn("TangledApi.asAccount")(function* <A>(
     credential: TangledCredential,
-    audience: string,
-    nsid: string,
+    use: (
+      pds: string,
+      signedIn: TangledSession,
+      token: Redacted.Redacted<string>,
+    ) => Effect.Effect<A, TangledApiError>,
   ) {
     const identity = yield* Cache.get(identities, credential.handle);
     const ask = (signedIn: TangledSession) =>
-      Clock.currentTimeMillis.pipe(
-        Effect.flatMap((now) =>
-          call(decodeServiceAuth, {
-            operation: "getServiceAuth",
-            url: xrpc(identity.pds, "com.atproto.server.getServiceAuth", {
-              aud: audience,
-              lxm: nsid,
-              exp: String(Math.floor(now / 1_000) + SERVICE_TOKEN_LIFE_SECONDS),
-            }),
-            token: Redacted.make(signedIn.accessJwt),
-          }),
-        ),
-      );
-    // A session the server has since expired is signed in again, once.
-    const granted = yield* ask(yield* session(credential)).pipe(
+      use(identity.pds, signedIn, Redacted.make(signedIn.accessJwt));
+    return yield* ask(yield* session(credential)).pipe(
       Effect.catchIf(
         (error) => error.reason === "unauthenticated",
         () =>
@@ -400,7 +509,78 @@ export const make = Effect.gen(function* () {
           ),
       ),
     );
+  });
+
+  const serviceToken = Effect.fn("TangledApi.serviceToken")(function* (
+    credential: TangledCredential,
+    audience: string,
+    nsid: string,
+  ) {
+    const granted = yield* asAccount(credential, (pds, _signedIn, token) =>
+      Clock.currentTimeMillis.pipe(
+        Effect.flatMap((now) =>
+          call(decodeServiceAuth, {
+            operation: "getServiceAuth",
+            url: xrpc(pds, "com.atproto.server.getServiceAuth", {
+              aud: audience,
+              lxm: nsid,
+              exp: String(Math.floor(now / 1_000) + SERVICE_TOKEN_LIFE_SECONDS),
+            }),
+            token,
+          }),
+        ),
+      ),
+    );
     return Redacted.make(granted.token);
+  });
+
+  /**
+   * `org.tangled.graph.attestation` on the account's own server, naming the record and the change
+   * that made it: what ties a knot-held record to its writer. Public repositories only; a private
+   * one's goes to Pocket, which T3 Code does not reach.
+   */
+  const attest = Effect.fn("TangledApi.attest")(function* (
+    credential: TangledCredential,
+    repository: TangledRepository,
+    written: typeof Written.Type,
+  ) {
+    // Without the knot's change id the SDK asks the knot which version made this cid.
+    const change =
+      written["x-tngl-change"] ??
+      (yield* call(decodeRecordVersions, {
+        operation: "listRecordVersions",
+        url: xrpc(knotOrigin(repository), "org.tangled.repo.listRecordVersions", {
+          uri: written.uri,
+          limit: "500",
+        }),
+      }).pipe(
+        Effect.map(
+          (listed) =>
+            listed.versions.filter((version) => version.cid === written.cid).at(-1)?.changeId,
+        ),
+        Effect.orElseSucceed(() => undefined),
+      ));
+    const now = yield* Clock.currentTimeMillis;
+    const clockId = yield* Random.nextIntBetween(0, 1023);
+    const record = {
+      $type: ATTESTATION,
+      subject: { uri: written.uri, cid: written.cid },
+      ...(change === undefined ? {} : { change }),
+      createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
+    };
+    yield* asAccount(credential, (pds, signedIn, token) =>
+      send({
+        operation: "attest",
+        url: xrpc(pds, "com.atproto.repo.putRecord", {}),
+        body: {
+          repo: signedIn.did,
+          collection: ATTESTATION,
+          rkey: tid(now * 1_000, clockId),
+          record,
+        },
+        token,
+      }),
+    );
   });
 
   const write = Effect.fn("TangledApi.write")(function* (input: {
@@ -419,22 +599,103 @@ export const make = Effect.gen(function* () {
     });
   });
 
+  const unclaimed = (cause: TangledApiError) =>
+    new TangledApiError({
+      operation: "attest",
+      status: null,
+      detail: `Tangled saved it, but your account's server did not record that you wrote it: ${cause.detail}`,
+    });
+
+  const writeRecord = Effect.fn("TangledApi.writeRecord")(function* (input: {
+    readonly operation: string;
+    readonly credential: TangledCredential;
+    readonly repository: TangledRepository;
+    readonly nsid: string;
+    readonly body: unknown;
+  }) {
+    const written = yield* write(input).pipe(
+      Effect.flatMap((text) =>
+        decodeWritten(text).pipe(
+          Effect.tapError(() =>
+            Effect.logDebug("Tangled answer unreadable", { operation: input.operation }),
+          ),
+          Effect.mapError(
+            () =>
+              new TangledApiError({
+                operation: "attest",
+                status: null,
+                detail: "Tangled saved it but did not say which record it wrote.",
+              }),
+          ),
+        ),
+      ),
+    );
+    yield* attest(input.credential, input.repository, written).pipe(Effect.mapError(unclaimed));
+    return { uri: written.uri, cid: written.cid };
+  });
+
   return TangledApi.of({
     repository: Effect.fn("TangledApi.repository")(function* (owner, name) {
       return yield* Cache.get(repositories, `${owner}\n${name}`);
     }),
-    listPulls: Effect.fn("TangledApi.listPulls")(function* (repoDid, status, limit) {
+    listPulls: Effect.fn("TangledApi.listPulls")(function* (repoDid, options) {
       const page = yield* call(decodePullList, {
         operation: "listPulls",
         url: xrpc(INDEX_ORIGIN, "org.tangled.repo.listPulls", {
           subject: repoDid,
-          status,
-          limit: String(limit),
+          status: options.status,
+          limit: String(options.limit),
           order: "desc",
+          cursor: options.cursor,
+          author: options.author,
         }),
       });
-      return page.items;
+      return { items: page.items, cursor: page.cursor ?? null };
     }),
+    identity: Effect.fn("TangledApi.identity")(function* (identifier) {
+      const found = yield* Cache.get(identities, identifier);
+      return { did: found.did, handle: found.handle };
+    }),
+    comments: Effect.fn("TangledApi.comments")(function* (subject, limit) {
+      return yield* call(decodeCommentList, {
+        operation: "listComments",
+        url: xrpc(INDEX_ORIGIN, "org.tangled.feed.listComments", {
+          subject,
+          limit: String(limit),
+          order: "asc",
+        }),
+      });
+    }),
+    diffStats: Effect.fn("TangledApi.diffStats")(function* (repository, base, head) {
+      const diff = yield* call(decodeDiffStats, {
+        operation: "getDiff",
+        url: xrpc(knotOrigin(repository), "org.tangled.git.getDiff", {
+          repo: repository.repoDid,
+          base,
+          head,
+        }),
+      });
+      return diff.stats;
+    }),
+    latestPatchText: Effect.fn("TangledApi.latestPatchText")(function* (repository, number) {
+      const path = [repository.owner, repository.name].map(encodeURIComponent).join("/");
+      return yield* send({
+        operation: "latestPatch",
+        url: `${WEB_ORIGIN}/${path}/pulls/${number}/latest.patch`,
+        accept: "text/plain",
+      });
+    }),
+    knotRecord: Effect.fn("TangledApi.knotRecord")(function* (repository, collection, rkey) {
+      return yield* call(decodeKnotRecord, {
+        operation: "getRecord",
+        url: xrpc(knotOrigin(repository), "com.atproto.repo.getRecord", {
+          repo: repository.repoDid,
+          collection,
+          rkey,
+        }),
+      });
+    }),
+    writeRecord,
     ticket: Effect.fn("TangledApi.ticket")(function* (repoDid, number) {
       return yield* call(decodeTicketView, {
         operation: "getTicketView",
@@ -482,21 +743,49 @@ export const make = Effect.gen(function* () {
           record: {
             $type: TICKET,
             title: { $type: "org.tangled.markup.markdown#inline", text: input.title },
-            body: { $type: "org.tangled.markup.markdown", text: input.body },
+            // The knot refuses an empty markdown body.
+            ...(input.body.trim() === ""
+              ? {}
+              : { body: { $type: "org.tangled.markup.markdown", text: input.body } }),
             state: "open",
             targetBranch: input.targetBranch,
             createdAt: DateTime.formatIso(now),
           },
         },
       });
-      const created = yield* decodeCreated(text).pipe(Effect.option);
-      const number = Option.isSome(created) ? ticketNumber(created.value.uri) : null;
-      if (number === null)
+      const written = yield* decodeWritten(text).pipe(Effect.option);
+      const number = Option.isSome(written) ? ticketNumber(written.value.uri) : null;
+      if (Option.isNone(written) || number === null)
         return yield* new TangledApiError({
           operation: "createRecord",
           status: null,
           detail: "Tangled made the pull request but did not say its number.",
         });
+      yield* attest(input.credential, input.repository, written.value).pipe(
+        // An unclaimed ticket is a pull request nobody opened: it is taken back.
+        Effect.tapError(() =>
+          write({
+            operation: "deleteRecord",
+            credential: input.credential,
+            repository: input.repository,
+            nsid: "com.atproto.repo.deleteRecord",
+            body: {
+              repo: input.repository.repoDid,
+              collection: TICKET,
+              rkey: String(number),
+              swapRecord: written.value.cid,
+            },
+          }).pipe(Effect.ignore),
+        ),
+        Effect.mapError(
+          (cause) =>
+            new TangledApiError({
+              operation: "attest",
+              status: null,
+              detail: `your account's server did not record that you opened it, so it was taken back: ${cause.detail}`,
+            }),
+        ),
+      );
       return number;
     }),
   });

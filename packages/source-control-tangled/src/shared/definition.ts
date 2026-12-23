@@ -113,7 +113,8 @@ export const settings = makeProviderSettingsSchema(
     }),
     appPassword: secret({
       title: "App password",
-      description: "An app password from your account's server. Used only to open pull requests.",
+      description:
+        "An app password from your account's server. Used to open, comment on and close pull requests.",
     }),
   },
   { order: ["handle", "appPassword"] },
@@ -160,8 +161,8 @@ export const definition = defineSourceControl({
     return repositoryUrlFromPagePath(page, REPOSITORY_PAGE_PATH);
   },
   changeRequestUrlFromReferenceAutolink: () => null,
-  // Reviewing and acting on pull requests in T3 Code is not built yet.
-  changeRequestActions: new Set(),
+  // Tangled's merge call is not documented, so pull requests are closed and reopened, not merged.
+  changeRequestActions: new Set(["close", "reopen"] as const),
   checkoutCommand: () => null,
   authorProfileUrl: ({ login }) =>
     login.trim() === "" ? null : `https://${TANGLED_HOST}/${encodeURIComponent(login)}`,
